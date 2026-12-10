@@ -22,9 +22,9 @@ import { VIEW_CHARS } from "./snapshot.mjs";
 import { acquire } from "./acquire.mjs";
 import { CODE_CHARS, DESCRIPTION, evaluate, killBrowser } from "./console.mjs";
 import { testLookup } from "./policy.mjs";
-import { checkProfileRoot } from "./profiles.mjs";
+import { checkProfileRoot, listProfiles } from "./profiles.mjs";
 import { search } from "./search.mjs";
-import { EDITIONS, googleNews } from "./google-news.mjs";
+import { DECODE, EDITIONS, googleNews } from "./google-news.mjs";
 
 function fail(message) {
   process.stderr.write(`browser-mcp: ${message}\n`);
@@ -88,11 +88,13 @@ const SEARCH_LIMIT_MS = { search: TEST_LIMIT ?? 30_000, news_search: TEST_LIMIT 
 // A document's fetch and its pages can take minutes; a browse call's limit is the browsers' own.
 const ACQUIRE_LIMIT_MS = TEST_LIMIT ?? 360_000;
 
-// Offline tests only: both services' origins go to a local recorder. The moved modules keep their URLs.
+// Offline tests only: both services' origins go to a local recorder. The moved modules keep their URLs. A request's
+// own signal (a news request's time to answer) is kept beside the call's.
 const ORIGINS = ["https://api.minimax.io", "https://news.google.com"];
 const searchFetch = (signal) => (url, init = {}) => {
   const origin = env.BROWSER_TEST_SEARCH_ORIGIN && ORIGINS.find((o) => url.startsWith(o));
-  return fetch(origin ? env.BROWSER_TEST_SEARCH_ORIGIN + url.slice(origin.length) : url, { ...init, signal });
+  return fetch(origin ? env.BROWSER_TEST_SEARCH_ORIGIN + url.slice(origin.length) : url,
+    { ...init, signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal });
 };
 
 // The arguments each browse action takes; any other is refused, so a misplaced one is not silently ignored
@@ -158,7 +160,8 @@ async function searchTool(name, args, fn) {
   const started = Date.now();
   const controller = new AbortController();
   try {
-    const result = await limited(name, () => fn(searchFetch(controller.signal)), () => controller.abort(), SEARCH_LIMIT_MS[name]);
+    const deadline = started + SEARCH_LIMIT_MS[name];
+    const result = await limited(name, () => fn(searchFetch(controller.signal), deadline), () => controller.abort(), SEARCH_LIMIT_MS[name]);
     searchLog({ type: "call", tool: name, args, ok: true, ms: Date.now() - started });
     return reply(result);
   } catch (error) {
@@ -184,17 +187,32 @@ function server() {
     `Start a browser of your own: a real, headed Chrome. Returns its handle, a random id; pass it as \`browser\` to every
 other call. Call start on its own and wait for its reply before browse, acquire or browser_eval: a handle made up
 before then (such as "b1") fails as an unknown browser.
-Without \`profile\` it runs on a throwaway copy of the base profile. With \`profile\` (the name of a profile the operator
-made, e.g. a signed-in one) it runs on that profile itself, with its cookies and logins. While your browser is open no
-other browser can open that profile: start fails at once, naming the browser that holds it. Your browser ends on the
-close tool, after 10 idle minutes, or when the service stops. At most 4 run at once: at the cap, start fails at once,
-so close one or try later.
+Without \`profile\` it runs on a throwaway copy of the base profile. With \`profile\` (call \`profiles\` to see the named
+profiles) it runs on that profile itself, with its cookies and logins. A named profile is a person's signed-in account,
+for you to read with: post, vote, send messages or change the account's settings only when the user asked for it.
+While your browser is open no other browser can open that profile: start fails at once, naming the browser that holds
+it. Your browser ends on the close tool, after 10 idle minutes, or when the service stops. At most 4 run at once: at
+the cap, start fails at once, so close one or try later.
 With \`save_dir\` (an absolute path to an existing directory) acquire saves pages and documents under
 <save_dir>/sources/; without it nothing can be saved: acquire fails, and a download is reported as not saved.`,
     { profile: z.string().min(1).optional(), save_dir: z.string().min(1).optional() },
     async ({ profile, save_dir }) => {
       try {
         return reply({ browser: start({ profile, saveDir: save_dir === undefined ? null : checkSaveDir(save_dir) }) });
+      } catch (error) {
+        return reply({ ok: false, error: error.message }, true);
+      }
+    },
+  );
+  s.tool(
+    "profiles",
+    `The named profiles you can pass to start as \`profile\`, sorted: each is a person's signed-in account the operator
+made, named for what it is. One another browser holds is listed too (start on it fails at once, saying so). Needs no
+browser.`,
+    {},
+    async () => {
+      try {
+        return reply(listProfiles(env.BROWSER_PROFILE_ROOT));
       } catch (error) {
         return reply({ ok: false, error: error.message }, true);
       }
@@ -334,14 +352,19 @@ which site to search. Needs no browser. Each call has a ${SEARCH_LIMIT_MS.search
     "news_search",
     `Google News' headlines for a query in one edition (${Object.keys(EDITIONS).join(", ")}; default US: its language and
 country), published between from and to (YYYY-MM-DD, UTC days). Returns up to 50 items, newest first: title, outlet,
-site (the outlet's address), published, url (the outlet's page) and google_url (Google's redirect). A url is null
-where Google's link did not decode, and the note says why: then find the outlet's page by its title. Paywalled
-outlets are listed too. A headline is never evidence and is not the page: open or acquire the page before you say
-what it says. Needs no browser. Each call has a ${SEARCH_LIMIT_MS.news_search / 1000} s limit.`,
-    { query: z.string().min(2), from: DAY, to: DAY, edition: z.enum(Object.keys(EDITIONS)).optional() },
-    async (args) => searchTool("news_search", args, (f) => {
+site (the outlet's address), published, url (the outlet's page) and google_url (Google's redirect). Only the first
+\`decode\` items' links are decoded to the outlet's page (default ${DECODE}, at most 50): raise it only when you need more
+pages, since every decoded link is a request to Google. A url is null where a link was not decoded, and the note says
+why: then find the outlet's page by its title. Google limits requests: every caller of this service shares one budget,
+so a call can wait for it, and the note says when it did or when decoding stopped early. Paywalled outlets are listed
+too. A headline is never evidence and is not the page: open or acquire the page before you say what it says. Needs no
+browser. Each call has a ${SEARCH_LIMIT_MS.news_search / 1000} s limit.`,
+    { query: z.string().min(2), from: DAY, to: DAY, edition: z.enum(Object.keys(EDITIONS)).optional(),
+      decode: z.number().int().min(0).max(50).optional() },
+    async (args) => searchTool("news_search", args, (f, deadline) => {
       if (args.from > args.to) throw new Error(`from ${args.from} is after to ${args.to}`);
-      return googleNews(f, { ...args, edition: args.edition ?? "US" });
+      return googleNews(f, { ...args, edition: args.edition ?? "US" }, { deadline,
+        log: (line) => searchLog({ tool: "news_search", args, ...line }) });
     }),
   );
   return s;

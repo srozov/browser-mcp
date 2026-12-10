@@ -80,7 +80,10 @@ async function startRecorder() {
         return json(200, { organic: [{ title: "Result for " + q, link: `${ISSUER}/reports`, snippet: "Annual reports", date: "2026-03-03" }],
           base_resp: { status_code: 0 } });
       }
-      if (req.url.startsWith("/rss/search")) return void res.writeHead(200, { "content-type": "application/xml" }).end(NEWS_XML);
+      if (req.url.startsWith("/rss/search")) {
+        if (new URL(req.url, "http://x").searchParams.get("q").startsWith("throttled ")) return void res.writeHead(429, { "retry-after": "0" }).end();
+        return void res.writeHead(200, { "content-type": "application/xml" }).end(NEWS_XML);
+      }
       if (req.url.startsWith("/rss/articles/")) {
         return void res.writeHead(200, { "content-type": "text/html" }).end(`<div data-n-a-sg="sig" data-n-a-ts="1763400000"></div>`);
       }
@@ -840,6 +843,31 @@ test("news_search refuses a day that is not on the calendar, and a range that en
   assert.equal(recorder.seen.length, before, "nothing was asked of Google");
 });
 
+test("profiles lists the profile root's directories, sorted, with no browser", async () => {
+  const { d, c } = await searcher();
+  assert.deepEqual(JSON.parse((await call(c, "profiles", {})).text), []);
+  mkdirSync(join(d.profileRoot, "work"));
+  mkdirSync(join(d.profileRoot, "news-site"));
+  writeFileSync(join(d.profileRoot, "stray.txt"), "");
+  const r = await call(c, "profiles", {});
+  assert.equal(r.error, false, r.text);
+  assert.deepEqual(JSON.parse(r.text), ["news-site", "work"]);
+  assert.deepEqual(readdirSync(join(d.stateDir, "profiles")), []);
+});
+
+test("news_search logs each 429 from Google to the search log, and fails after three", async () => {
+  const { d, c } = await searcher();
+  const r = await searched(c, "news_search", { query: "throttled Example Widgets AG", from: "2026-11-13", to: "2026-11-18" });
+  assert.equal(r.error, true);
+  assert.match(r.text, /HTTP 429 \(too many requests\) 3 times/);
+  const lines = readdirSync(join(d.stateDir, "logs")).filter((n) => n.startsWith("search-"))
+    .flatMap((n) => readFileSync(join(d.stateDir, "logs", n), "utf8").trim().split("\n").map((l) => JSON.parse(l)));
+  const throttled = lines.filter((l) => l.type === "google_429");
+  assert.deepEqual(throttled.map((l) => [l.tool, l.request, l.attempt, l.retry_after_ms, l.sent_in_window]),
+    [["news_search", "search", 1, 0, 1], ["news_search", "search", 2, 0, 2], ["news_search", "search", 3, 0, 3]]);
+  assert.equal(throttled[0].args.query, "throttled Example Widgets AG");
+});
+
 test("neither search needs a start or a handle", async () => {
   const { d, c } = await searcher();
   assert.equal((await searched(c, "search", { query: "Example Widgets" })).error, false);
@@ -929,5 +957,6 @@ test("the key is in no reply and no log line", async () => {
   const lines = searchDaemons.flatMap((d) => readdirSync(join(d.stateDir, "logs")).filter((n) => /^search-\d{4}-\d{2}-\d{2}\.jsonl$/.test(n))
     .flatMap((n) => readFileSync(join(d.stateDir, "logs", n), "utf8").trim().split("\n").map((l) => JSON.parse(l))));
   assert.ok(lines.length >= 8);
-  for (const l of lines) assert.ok(l.tool && l.args && typeof l.ok === "boolean" && typeof l.ms === "number");
+  for (const l of lines.filter((l) => l.type === "call")) assert.ok(l.tool && l.args && typeof l.ok === "boolean" && typeof l.ms === "number");
+  assert.ok(lines.every((l) => ["call", "google_429"].includes(l.type)));
 });
