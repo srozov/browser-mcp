@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkProfileRoot, profilePath } from "../src/profiles.mjs";
+import { checkProfileRoot, listProfiles, profilePath } from "../src/profiles.mjs";
 
 const tmp = mkdtempSync(join(tmpdir(), "browser-mcp-profiles-"));
 const root = join(tmp, "root");
@@ -58,5 +58,23 @@ describe("checkProfileRoot", () => {
   });
   it("sees through a symlink to the base profile", () => {
     assert.throws(check(join(tmp, "baselink")), /BROWSER_BASE_PROFILE/);
+  });
+});
+
+describe("listProfiles", () => {
+  it("lists the root's directories, sorted, without a stray file", () => {
+    const r = join(tmp, "listed");
+    mkdirSync(join(r, "work"), { recursive: true });
+    mkdirSync(join(r, "news-site"));
+    writeFileSync(join(r, "notes.txt"), "");
+    assert.deepEqual(listProfiles(r), ["news-site", "work"]);
+  });
+  it("leaves out symlinks, which start refuses", () => {
+    assert.deepEqual(listProfiles(root), ["a"]);
+  });
+  it("gives [] for an empty root", () => {
+    const r = join(tmp, "empty");
+    mkdirSync(r);
+    assert.deepEqual(listProfiles(r), []);
   });
 });

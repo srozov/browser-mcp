@@ -1,7 +1,7 @@
 // Named profiles a caller brings: directories in the profile root that the daemon never creates, clones or
 // deletes. The hold on one lives in the browser table (browsers.mjs), not here: these are pure checks.
 
-import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
 
 // The real path of p; for a path that does not exist yet, its nearest existing parent's real path plus the rest.
@@ -35,4 +35,9 @@ export function profilePath(root, name) {
   if (!st) throw new Error(`no profile "${name}" in the profile root: make it first (see the README)`);
   if (!st.isDirectory()) throw new Error(`profile "${name}" is not a plain directory in the profile root (a symlink or a file)`);
   return dir;
+}
+
+/** The named profiles: the root's plain directories, by name, sorted. The directory is the registry. */
+export function listProfiles(root) {
+  return readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort();
 }

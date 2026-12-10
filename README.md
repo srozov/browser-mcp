@@ -42,7 +42,7 @@ A named profile is a caller's own, a signed-in one say. To make one, run
 allows one process per profile, so quit any desktop Chrome on it before a `start`). The daemon's browsers run on
 invisible displays, so sign in on the desktop, not through the daemon. `start {profile: "<name>"}` runs on it
 directly: it is never copied or deleted, and the browser holds it until it ends. The daemon never creates a named
-profile.
+profile. The `profiles` tool lists them: the root's directories, so a new one shows up as soon as it is made.
 
 ## Run as a service
 
@@ -125,6 +125,8 @@ Tools:
   shell, environment, `context.request` or network client of its own. Every request the browser makes still
   passes the source policy. It guards against accidental cross-talk between callers, not against a hostile one.
 - `close {browser}`: ends the browser. A throwaway profile copy is deleted; a named profile stays.
+- `profiles`: the named profiles' names (the profile root's plain directories), sorted; one a browser holds is
+  listed too. No browser.
 - `search {query}`: up to 10 web results (title, url, snippet, date) through MiniMax; 30 s limit; no browser.
 - `news_search {query, from, to, edition?}`: Google News headlines in the day range, newest first, at most 50,
   each with the outlet's decoded URL, or `url: null` and its `google_url`. Editions: CH, US, GB, DE, AT, FR, HK,

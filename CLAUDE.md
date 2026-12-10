@@ -49,8 +49,8 @@ reading a news article"), never by the private project it came from.
      `acquire {url}` of a public PDF (its `pages/0001.txt`, `0001.png` and `reading/0001.txt` are under
      `<save_dir>/sources/<id>/`),
      the same `acquire {url}` again ("already acquired"), `browser_eval` clicking a PDF link on a page (its
-     `browser.downloads` holds the source_id), `close`; `start {profile: "a"}`, `browse open`, a second
-     `start {profile: "a"}` fails naming the first, `close`; then `search` on a query and
+     `browser.downloads` holds the source_id), `close`; `profiles` (`["a"]`), `start {profile: "a"}`,
+     `browse open`, a second `start {profile: "a"}` fails naming the first, `close`; then `search` on a query and
      `news_search` on a query and a recent day range, with no `start`;
   5. stop the daemon with Ctrl-C;
   6. check that `pgrep -f <state dir>` and `pgrep -f <checkout>/src/console-child.mjs` print nothing, no Xvfb

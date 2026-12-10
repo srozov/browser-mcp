@@ -22,7 +22,7 @@ import { VIEW_CHARS } from "./snapshot.mjs";
 import { acquire } from "./acquire.mjs";
 import { CODE_CHARS, DESCRIPTION, evaluate, killBrowser } from "./console.mjs";
 import { testLookup } from "./policy.mjs";
-import { checkProfileRoot } from "./profiles.mjs";
+import { checkProfileRoot, listProfiles } from "./profiles.mjs";
 import { search } from "./search.mjs";
 import { EDITIONS, googleNews } from "./google-news.mjs";
 
@@ -184,17 +184,32 @@ function server() {
     `Start a browser of your own: a real, headed Chrome. Returns its handle, a random id; pass it as \`browser\` to every
 other call. Call start on its own and wait for its reply before browse, acquire or browser_eval: a handle made up
 before then (such as "b1") fails as an unknown browser.
-Without \`profile\` it runs on a throwaway copy of the base profile. With \`profile\` (the name of a profile the operator
-made, e.g. a signed-in one) it runs on that profile itself, with its cookies and logins. While your browser is open no
-other browser can open that profile: start fails at once, naming the browser that holds it. Your browser ends on the
-close tool, after 10 idle minutes, or when the service stops. At most 4 run at once: at the cap, start fails at once,
-so close one or try later.
+Without \`profile\` it runs on a throwaway copy of the base profile. With \`profile\` (call \`profiles\` to see the named
+profiles) it runs on that profile itself, with its cookies and logins. A named profile is a person's signed-in account,
+for you to read with: post, vote, send messages or change the account's settings only when the user asked for it.
+While your browser is open no other browser can open that profile: start fails at once, naming the browser that holds
+it. Your browser ends on the close tool, after 10 idle minutes, or when the service stops. At most 4 run at once: at
+the cap, start fails at once, so close one or try later.
 With \`save_dir\` (an absolute path to an existing directory) acquire saves pages and documents under
 <save_dir>/sources/; without it nothing can be saved: acquire fails, and a download is reported as not saved.`,
     { profile: z.string().min(1).optional(), save_dir: z.string().min(1).optional() },
     async ({ profile, save_dir }) => {
       try {
         return reply({ browser: start({ profile, saveDir: save_dir === undefined ? null : checkSaveDir(save_dir) }) });
+      } catch (error) {
+        return reply({ ok: false, error: error.message }, true);
+      }
+    },
+  );
+  s.tool(
+    "profiles",
+    `The named profiles you can pass to start as \`profile\`, sorted: each is a person's signed-in account the operator
+made, named for what it is. One another browser holds is listed too (start on it fails at once, saying so). Needs no
+browser.`,
+    {},
+    async () => {
+      try {
+        return reply(listProfiles(env.BROWSER_PROFILE_ROOT));
       } catch (error) {
         return reply({ ok: false, error: error.message }, true);
       }
