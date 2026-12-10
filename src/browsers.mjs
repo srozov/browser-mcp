@@ -112,6 +112,25 @@ export function searchLog(event) {
 }
 
 /**
+ * The debugging port Chrome writes to <profile>/DevToolsActivePort. Chrome writes it once its debugging server
+ * listens, which can come after the launch has returned (seen on CI: the browser then failed to start), so the file
+ * is waited for, up to `limitMs`, until its first line is a port.
+ */
+export async function devToolsPort(profile, limitMs = 5_000) {
+  const file = join(profile, "DevToolsActivePort");
+  for (const started = Date.now(); ; await new Promise((ok) => setTimeout(ok, 50))) {
+    let port = "";
+    try {
+      port = readFileSync(file, "utf8").split("\n")[0];
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    if (/^\d+$/.test(port)) return port;
+    if (Date.now() - started >= limitMs) throw new Error(`Chrome wrote no debugging port to ${file} within ${limitMs / 1000} s`);
+  }
+}
+
+/**
  * A browser of one's own: a handle and, without a name, a copy of the base profile; with one, the named profile
  * itself. A named browser holds its profile while it is in the table or in `closing`: there is no lock file.
  * `saveDir` (checked by the daemon) is where acquire saves. Chrome launches on the first call.
@@ -241,7 +260,7 @@ export async function ensureBrowser(b) {
     // The console's endpoint, and the PID a console timeout kills: closing the context does not stop a renderer
     // running a script. Without either the browser is not used.
     try {
-      const [port] = readFileSync(join(b.profile, "DevToolsActivePort"), "utf8").split("\n");
+      const port = await devToolsPort(b.profile);
       const session = await context.browser().newBrowserCDPSession();
       const { processInfo } = await session.send("SystemInfo.getProcessInfo");
       b.pid = processInfo.find((p) => p.type === "browser")?.id;
