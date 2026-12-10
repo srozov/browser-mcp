@@ -113,12 +113,15 @@ export class RateLimited extends Error {
   }
 }
 
+const HISTORY_MS = 600_000;   // how far back `recent` counts, for the 429 log lines
+
 /**
  * At most `requests` in any `windowMs`. Over it, a request waits for a free one; after a 429, none goes out until
  * the pause ends. A request that would wait past `by` is not sent: take throws RateLimited at once.
  */
 export function rateLimiter({ requests, windowMs }, { now = Date.now, sleep = (ms) => setTimeout(ms) } = {}) {
   const sent = [];
+  const history = [];   // every request of the last 10 minutes, so a 429 can be logged with the traffic before it
   let resumeAt = 0;
   const free = () => {
     while (sent.length && sent[0] <= now() - windowMs) sent.shift();
@@ -132,12 +135,21 @@ export function rateLimiter({ requests, windowMs }, { now = Date.now, sleep = (m
       for (;;) {
         const t = free();
         if (t > by) throw new RateLimited(t - now());
-        if (t <= now()) return void sent.push(now());
+        if (t <= now()) {
+          sent.push(now());
+          history.push(now());
+          while (history[0] <= now() - HISTORY_MS) history.shift();
+          return;
+        }
         await sleep(t - now());
       }
     },
     pause(ms) {
       resumeAt = Math.max(resumeAt, now() + ms);
+    },
+    /** The requests sent in the last `ms` (at most 10 minutes), the one just answered included. */
+    recent(ms) {
+      return history.filter((t) => t > now() - Math.min(ms, HISTORY_MS)).length;
     },
   };
 }
@@ -155,8 +167,10 @@ function retryAfter(response, now) {
 
 // One request within the shared limit, sent by `by` at the latest. A 429 pauses every caller's requests for its
 // Retry-After, or else 2 s then 4 s, and the request goes again at most `retries` times; the last answer is returned,
-// a 429 included. The call's time spent waiting (wall-clock, its parallel requests counted once) goes to ctx.queuedMs.
-async function send(ctx, url, init, by, retries) {
+// a 429 included. Each 429 is logged with the daemon's requests to Google before it, since Google publishes no
+// threshold and the budget is tuned from these lines. The call's time spent waiting (wall-clock, its parallel
+// requests counted once) goes to ctx.queuedMs. `kind` names the request in the log: search, article or decoding.
+async function send(ctx, kind, url, init, by, retries) {
   for (let attempt = 0; ; attempt++) {
     if (ctx.waiting++ === 0) ctx.waitStart = ctx.limiter.now();
     try {
@@ -166,7 +180,13 @@ async function send(ctx, url, init, by, retries) {
     }
     const response = await ctx.fetchFn(url, init);
     if (response.status !== 429) return response;
-    ctx.limiter.pause(retryAfter(response, ctx.limiter.now()) ?? BACKOFF_MS * 2 ** attempt);
+    const after = retryAfter(response, ctx.limiter.now());
+    const pause = after ?? BACKOFF_MS * 2 ** attempt;
+    ctx.limiter.pause(pause);
+    const { limiter } = ctx;
+    ctx.log({ type: "google_429", request: kind, attempt: attempt + 1, retry_after_ms: after, pause_ms: pause,
+      sent_in_window: limiter.recent(limiter.windowMs), window_ms: limiter.windowMs,
+      sent_last_minute: limiter.recent(60_000), sent_last_10_minutes: limiter.recent(HISTORY_MS) });
     if (attempt >= retries) return response;
   }
 }
@@ -178,7 +198,7 @@ async function signatureOf(ctx, id, edition, by) {
   const [hl, gl, ceid] = EDITIONS[edition];
   let url = `${RSS_ARTICLE}${id}?${new URLSearchParams({ hl, gl, ceid })}`;
   for (let hop = 0; hop < 3; hop++) {
-    const response = await send(ctx, url, { redirect: "manual", headers: CONSENT }, by, 0);
+    const response = await send(ctx, "article", url, { redirect: "manual", headers: CONSENT }, by, 0);
     const location = response.headers?.get?.("location");
     if (response.status >= 300 && response.status < 400 && location) {
       const next = new URL(location, url);
@@ -224,7 +244,7 @@ async function decode(ctx, items, count, edition) {
   if (!pending.length) return [...reasons];
   let response;
   try {
-    response = await send(ctx, BATCHEXECUTE, { method: "POST", body: batchBody(pending),
+    response = await send(ctx, "decoding", BATCHEXECUTE, { method: "POST", body: batchBody(pending),
       headers: { ...CONSENT, "content-type": "application/x-www-form-urlencoded;charset=UTF-8" } }, ctx.deadline - ANSWER_MS, RETRIES);
   } catch (e) {
     if (e instanceof RateLimited) return [...reasons, "the rate limit left no time for the decoding request before the call's limit"];
@@ -240,17 +260,17 @@ async function decode(ctx, items, count, edition) {
 /**
  * Google News' headlines for `query` in one edition, published between `from` and `to` (YYYY-MM-DD), the first
  * `decode` links decoded. Every request goes through the shared rate limit and is sent before `deadline` (ms since
- * the epoch, the call's own limit).
+ * the epoch, the call's own limit); `log` gets a line for each 429.
  */
-export async function googleNews(fetchFn, { query, edition, from, to, decode: count = DECODE }, { deadline, limiter = NEWS_LIMITER }) {
+export async function googleNews(fetchFn, { query, edition, from, to, decode: count = DECODE }, { deadline, limiter = NEWS_LIMITER, log = () => {} }) {
   if (!Object.hasOwn(EDITIONS, edition)) throw new Error(`no edition ${edition}: one of ${Object.keys(EDITIONS).join(", ")}`);
   if (!Number.isFinite(deadline)) throw new Error("googleNews needs the call's deadline");
-  const ctx = { fetchFn, limiter, deadline, queuedMs: 0, waiting: 0, waitStart: 0 };
+  const ctx = { fetchFn, limiter, deadline, log, queuedMs: 0, waiting: 0, waitStart: 0 };
   const [hl, gl, ceid] = EDITIONS[edition];
   const q = `${query} after:${from} before:${nextDay(to)}`;
   let response;
   try {
-    response = await send(ctx, `${RSS_SEARCH}?${new URLSearchParams({ q, hl, gl, ceid })}`, { headers: CONSENT }, deadline - ANSWER_MS, RETRIES);
+    response = await send(ctx, "search", `${RSS_SEARCH}?${new URLSearchParams({ q, hl, gl, ceid })}`, { headers: CONSENT }, deadline - ANSWER_MS, RETRIES);
   } catch (e) {
     if (e instanceof RateLimited) {
       throw new Error(`news.google.com is rate-limited for this daemon: no request can go out within this call's limit; try again in ${Math.ceil(e.freeInMs / 1000)} s`);

@@ -361,7 +361,8 @@ browser. Each call has a ${SEARCH_LIMIT_MS.news_search / 1000} s limit.`,
       decode: z.number().int().min(0).max(50).optional() },
     async (args) => searchTool("news_search", args, (f, deadline) => {
       if (args.from > args.to) throw new Error(`from ${args.from} is after to ${args.to}`);
-      return googleNews(f, { ...args, edition: args.edition ?? "US" }, { deadline });
+      return googleNews(f, { ...args, edition: args.edition ?? "US" }, { deadline,
+        log: (line) => searchLog({ tool: "news_search", args, ...line }) });
     }),
   );
   return s;

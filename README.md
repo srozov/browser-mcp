@@ -138,7 +138,10 @@ Tools:
   not decoded. Nothing is cached.
 
 Neither search needs `start`. A search result is never evidence: open the page itself. Search calls are logged to
-`logs/search-YYYY-MM-DD.jsonl`.
+`logs/search-YYYY-MM-DD.jsonl`, and so is each 429 from Google (`type: "google_429"`): which request it was
+(`search`, `article` or `decoding`), the attempt, the `Retry-After` and the pause, and the daemon's requests to Google
+before it (`sent_in_window`, `sent_last_minute`, `sent_last_10_minutes`), the one answered included. Google
+publishes no limit: these lines are how the budget is tuned.
 
 ## Source policy
 

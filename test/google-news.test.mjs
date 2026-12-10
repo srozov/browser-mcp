@@ -190,3 +190,17 @@ test("a search the limit cannot fit before the call's limit fails at once; decod
   assert.match(out.note, /^9 links did not decode \(the rate limit left no time to ask the rest before the call's limit;/);
   assert.match(out.note, /waited 30 s/);
 });
+
+test("each 429 is logged with which request it was and the daemon's requests to Google before it", async () => {
+  const lines = [];
+  const { limiter, deadline } = limits({ requests: 100, windowMs: 12_000 });
+  const g = google({ rss: manyItems(3), answer: (url, calls) => (url.startsWith(RSS_SEARCH) && calls.length === 1)
+    || url.includes("CBMi0000") ? tooMany(url.startsWith(RSS_SEARCH) ? { "retry-after": "3" } : {}) : null });
+  await googleNews(g.fetchFn, { ...RANGE, decode: 1 }, { limiter, deadline, log: (line) => lines.push(line) });
+  assert.deepEqual(lines, [
+    { type: "google_429", request: "search", attempt: 1, retry_after_ms: 3000, pause_ms: 3000,
+      sent_in_window: 1, window_ms: 12_000, sent_last_minute: 1, sent_last_10_minutes: 1 },
+    { type: "google_429", request: "article", attempt: 1, retry_after_ms: null, pause_ms: 2000,
+      sent_in_window: 3, window_ms: 12_000, sent_last_minute: 3, sent_last_10_minutes: 3 },
+  ]);
+});
