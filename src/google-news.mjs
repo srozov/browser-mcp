@@ -117,7 +117,8 @@ const HISTORY_MS = 600_000;   // how far back `recent` counts, for the 429 log l
 
 /**
  * At most `requests` in any `windowMs`. Over it, a request waits for a free one; after a 429, none goes out until
- * the pause ends. A request that would wait past `by` is not sent: take throws RateLimited at once.
+ * the pause ends. A request that would wait past `by` is not sent: take throws RateLimited at once. A request whose
+ * `halt` is stopped while it waits takes no slot: take returns false.
  */
 export function rateLimiter({ requests, windowMs }, { now = Date.now, sleep = (ms) => setTimeout(ms) } = {}) {
   const sent = [];
@@ -131,15 +132,16 @@ export function rateLimiter({ requests, windowMs }, { now = Date.now, sleep = (m
   return {
     now,
     windowMs,
-    async take(by) {
+    async take(by, halt) {
       for (;;) {
+        if (halt?.stopped) return false;
         const t = free();
         if (t > by) throw new RateLimited(t - now());
         if (t <= now()) {
           sent.push(now());
           history.push(now());
           while (history[0] <= now() - HISTORY_MS) history.shift();
-          return;
+          return true;
         }
         await sleep(t - now());
       }
@@ -170,14 +172,17 @@ function retryAfter(response, now) {
 // a 429 included. Each 429 is logged with the daemon's requests to Google before it, since Google publishes no
 // threshold and the budget is tuned from these lines. The call's time spent waiting (wall-clock, its parallel
 // requests counted once) goes to ctx.queuedMs. `kind` names the request in the log: search, article or decoding.
-async function send(ctx, kind, url, init, by, retries) {
+// With `halt`, a request whose turn comes after halt.stopped was set is not sent: send returns null.
+async function send(ctx, kind, url, init, by, retries, halt) {
   for (let attempt = 0; ; attempt++) {
     if (ctx.waiting++ === 0) ctx.waitStart = ctx.limiter.now();
+    let go;
     try {
-      await ctx.limiter.take(by);
+      go = await ctx.limiter.take(by, halt);
     } finally {
       if (--ctx.waiting === 0) ctx.queuedMs += ctx.limiter.now() - ctx.waitStart;
     }
+    if (!go) return null;
     const response = await ctx.fetchFn(url, init);
     if (response.status !== 429) return response;
     const after = retryAfter(response, ctx.limiter.now());
@@ -193,12 +198,13 @@ async function send(ctx, kind, url, init, by, retries) {
 
 // An article page that redirects stays on news.google.com for at most three hops; anywhere else (Google's consent page,
 // should it come back despite the cookie), the link does not decode. Returns the signature or why not; `stop` when
-// the rest should not be asked either.
-async function signatureOf(ctx, id, edition, by) {
+// the rest should not be asked either; `halted` when another page stopped them while this one waited for the limit.
+async function signatureOf(ctx, id, edition, by, halt) {
   const [hl, gl, ceid] = EDITIONS[edition];
   let url = `${RSS_ARTICLE}${id}?${new URLSearchParams({ hl, gl, ceid })}`;
   for (let hop = 0; hop < 3; hop++) {
-    const response = await send(ctx, "article", url, { redirect: "manual", headers: CONSENT }, by, 0);
+    const response = await send(ctx, "article", url, { redirect: "manual", headers: CONSENT }, by, 0, halt);
+    if (!response) return { halted: true };
     const location = response.headers?.get?.("location");
     if (response.status >= 300 && response.status < 400 && location) {
       const next = new URL(location, url);
@@ -215,29 +221,29 @@ async function signatureOf(ctx, id, edition, by) {
 
 // Decodes the links of items[0 .. count) in place; returns why links did not decode, or []. Once Google sends one
 // article page elsewhere, or answers one 429, the rest are not asked; nor are they once the rate limit leaves no time
-// for them. The article pages stop a whole window before the decoding request's own cutoff, so the budget they used
+// for them, even the pages already waiting for the limit. The article pages stop a whole window before the decoding request's own cutoff, so the budget they used
 // is free again for it.
 async function decode(ctx, items, count, edition) {
   const pending = [];
   const reasons = new Set();
   const pagesBy = ctx.deadline - ANSWER_MS - ctx.limiter.windowMs;
   let next = 0;
-  let stopped = false;
+  const halt = { stopped: false };
   const worker = async () => {
-    while (next < count && !stopped) {
+    while (next < count && !halt.stopped) {
       const index = next++;
       const id = articleId(items[index].google_url);
       let found;
       try {
-        found = id ? await signatureOf(ctx, id, edition, pagesBy) : { reason: "a link is not a Google News article" };
+        found = id ? await signatureOf(ctx, id, edition, pagesBy, halt) : { reason: "a link is not a Google News article" };
       } catch (e) {
         found = e instanceof RateLimited
           ? { reason: "the rate limit left no time to ask the rest before the call's limit", stop: true }
           : { reason: String(e.message || e) };
       }
       if (found.signature) pending.push({ index, id, ...found });
-      else reasons.add(found.reason);
-      if (found.stop) stopped = true;
+      else if (!found.halted) reasons.add(found.reason);
+      if (found.stop) halt.stopped = true;
     }
   };
   await Promise.all(Array.from({ length: DECODE_CONCURRENCY }, worker));

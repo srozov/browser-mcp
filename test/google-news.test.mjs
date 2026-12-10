@@ -176,6 +176,17 @@ test("an article page answered 429 stops the decoding: the rest are not asked, t
   assert.match(out.note, /an article page answered HTTP 429, so decoding stopped there/);
 });
 
+test("an article page answered 429 stops the pages still waiting for the limit: none of them goes out after it", async () => {
+  // A budget of two: the search and the first page go at once, the other workers wait for the window. The first page
+  // answers 429 (Retry-After 0, so the test does not sit out the pause); the waiting pages must then not be asked.
+  const limiter = rateLimiter({ requests: 2, windowMs: 300 });
+  const g = google({ rss: manyItems(10), answer: (url) => url.includes("CBMi0000") ? tooMany({ "retry-after": "0" }) : null });
+  const out = await googleNews(g.fetchFn, { ...RANGE, decode: 10 }, { limiter, deadline: Date.now() + 60_000 });
+  assert.deepEqual(articles(g.calls).map((c) => new URL(c.url).pathname.split("/").at(-1)), ["CBMi0000"]);
+  assert.equal(limiter.recent(60_000), 2, "the pages not sent took no slot: the search and the first page did");
+  assert.match(out.note, /^10 links did not decode \(an article page answered HTTP 429, so decoding stopped there\)/);
+});
+
 test("a search the limit cannot fit before the call's limit fails at once; decoding stops when time runs short", async () => {
   const { limiter, deadline } = limits({ requests: 1, windowMs: 60_000 });
   await limiter.take(deadline);
