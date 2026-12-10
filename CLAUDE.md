@@ -50,8 +50,9 @@ reading a news article"), never by the private project it came from.
      `<save_dir>/sources/<id>/`),
      the same `acquire {url}` again ("already acquired"), `browser_eval` clicking a PDF link on a page (its
      `browser.downloads` holds the source_id), `close`; `profiles` (`["a"]`), `start {profile: "a"}`,
-     `browse open`, a second `start {profile: "a"}` fails naming the first, `close`; then `search` on a query and
-     `news_search` on a query and a recent day range, with no `start`;
+     `browse open`, a second `start {profile: "a"}` fails naming the first, `close`; then `search` on a query,
+     `news_search` on a query and a recent day range (the first 10 links decoded, the note naming the rest) and
+     again with `decode: 0` (no link decoded), with no `start`;
   5. stop the daemon with Ctrl-C;
   6. check that `pgrep -f <state dir>` and `pgrep -f <checkout>/src/console-child.mjs` print nothing, no Xvfb
      of its own is left, `<state dir>/profiles` and `<state dir>/downloads` are empty, `pgrep -f <profile root>`

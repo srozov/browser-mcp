@@ -24,7 +24,7 @@ import { CODE_CHARS, DESCRIPTION, evaluate, killBrowser } from "./console.mjs";
 import { testLookup } from "./policy.mjs";
 import { checkProfileRoot, listProfiles } from "./profiles.mjs";
 import { search } from "./search.mjs";
-import { EDITIONS, googleNews } from "./google-news.mjs";
+import { DECODE, EDITIONS, googleNews } from "./google-news.mjs";
 
 function fail(message) {
   process.stderr.write(`browser-mcp: ${message}\n`);
@@ -158,7 +158,8 @@ async function searchTool(name, args, fn) {
   const started = Date.now();
   const controller = new AbortController();
   try {
-    const result = await limited(name, () => fn(searchFetch(controller.signal)), () => controller.abort(), SEARCH_LIMIT_MS[name]);
+    const deadline = started + SEARCH_LIMIT_MS[name];
+    const result = await limited(name, () => fn(searchFetch(controller.signal), deadline), () => controller.abort(), SEARCH_LIMIT_MS[name]);
     searchLog({ type: "call", tool: name, args, ok: true, ms: Date.now() - started });
     return reply(result);
   } catch (error) {
@@ -349,14 +350,18 @@ which site to search. Needs no browser. Each call has a ${SEARCH_LIMIT_MS.search
     "news_search",
     `Google News' headlines for a query in one edition (${Object.keys(EDITIONS).join(", ")}; default US: its language and
 country), published between from and to (YYYY-MM-DD, UTC days). Returns up to 50 items, newest first: title, outlet,
-site (the outlet's address), published, url (the outlet's page) and google_url (Google's redirect). A url is null
-where Google's link did not decode, and the note says why: then find the outlet's page by its title. Paywalled
-outlets are listed too. A headline is never evidence and is not the page: open or acquire the page before you say
-what it says. Needs no browser. Each call has a ${SEARCH_LIMIT_MS.news_search / 1000} s limit.`,
-    { query: z.string().min(2), from: DAY, to: DAY, edition: z.enum(Object.keys(EDITIONS)).optional() },
-    async (args) => searchTool("news_search", args, (f) => {
+site (the outlet's address), published, url (the outlet's page) and google_url (Google's redirect). Only the first
+\`decode\` items' links are decoded to the outlet's page (default ${DECODE}, at most 50): raise it only when you need more
+pages, since every decoded link is a request to Google. A url is null where a link was not decoded, and the note says
+why: then find the outlet's page by its title. Google limits requests: every caller of this service shares one budget,
+so a call can wait for it, and the note says when it did or when decoding stopped early. Paywalled outlets are listed
+too. A headline is never evidence and is not the page: open or acquire the page before you say what it says. Needs no
+browser. Each call has a ${SEARCH_LIMIT_MS.news_search / 1000} s limit.`,
+    { query: z.string().min(2), from: DAY, to: DAY, edition: z.enum(Object.keys(EDITIONS)).optional(),
+      decode: z.number().int().min(0).max(50).optional() },
+    async (args) => searchTool("news_search", args, (f, deadline) => {
       if (args.from > args.to) throw new Error(`from ${args.from} is after to ${args.to}`);
-      return googleNews(f, { ...args, edition: args.edition ?? "US" });
+      return googleNews(f, { ...args, edition: args.edition ?? "US" }, { deadline });
     }),
   );
   return s;

@@ -128,9 +128,14 @@ Tools:
 - `profiles`: the named profiles' names (the profile root's plain directories), sorted; one a browser holds is
   listed too. No browser.
 - `search {query}`: up to 10 web results (title, url, snippet, date) through MiniMax; 30 s limit; no browser.
-- `news_search {query, from, to, edition?}`: Google News headlines in the day range, newest first, at most 50,
-  each with the outlet's decoded URL, or `url: null` and its `google_url`. Editions: CH, US, GB, DE, AT, FR, HK,
-  CN, RU (default US); 60 s limit; no browser.
+- `news_search {query, from, to, edition?, decode?}`: Google News headlines in the day range, newest first, at most
+  50, each with its `google_url`; the first `decode` (default 10, at most 50) also with the outlet's decoded URL, the
+  others with `url: null`. Editions: CH, US, GB, DE, AT, FR, HK, CN, RU (default US); 60 s limit; no browser. Every
+  request to news.google.com goes through one rate limit the whole daemon shares: 12 requests in any 12 s, so one
+  call with the default `decode` does not wait. A request over it waits, within the call's limit. A 429 pauses every
+  request for its `Retry-After`, or 2 s then 4 s; the search and the decoding request are sent again at most twice,
+  and a 429 on an article page stops that call's decoding. The note says how long the call waited and why links were
+  not decoded. Nothing is cached.
 
 Neither search needs `start`. A search result is never evidence: open the page itself. Search calls are logged to
 `logs/search-YYYY-MM-DD.jsonl`.
