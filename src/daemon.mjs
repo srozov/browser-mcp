@@ -88,11 +88,13 @@ const SEARCH_LIMIT_MS = { search: TEST_LIMIT ?? 30_000, news_search: TEST_LIMIT 
 // A document's fetch and its pages can take minutes; a browse call's limit is the browsers' own.
 const ACQUIRE_LIMIT_MS = TEST_LIMIT ?? 360_000;
 
-// Offline tests only: both services' origins go to a local recorder. The moved modules keep their URLs.
+// Offline tests only: both services' origins go to a local recorder. The moved modules keep their URLs. A request's
+// own signal (a news request's time to answer) is kept beside the call's.
 const ORIGINS = ["https://api.minimax.io", "https://news.google.com"];
 const searchFetch = (signal) => (url, init = {}) => {
   const origin = env.BROWSER_TEST_SEARCH_ORIGIN && ORIGINS.find((o) => url.startsWith(o));
-  return fetch(origin ? env.BROWSER_TEST_SEARCH_ORIGIN + url.slice(origin.length) : url, { ...init, signal });
+  return fetch(origin ? env.BROWSER_TEST_SEARCH_ORIGIN + url.slice(origin.length) : url,
+    { ...init, signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal });
 };
 
 // The arguments each browse action takes; any other is refused, so a misplaced one is not silently ignored

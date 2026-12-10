@@ -133,9 +133,10 @@ Tools:
   others with `url: null`. Editions: CH, US, GB, DE, AT, FR, HK, CN, RU (default US); 60 s limit; no browser. Every
   request to news.google.com goes through one rate limit the whole daemon shares: 12 requests in any 12 s, so one
   call with the default `decode` does not wait. A request over it waits, within the call's limit. A 429 pauses every
-  request for its `Retry-After`, or 2 s then 4 s; the search and the decoding request are sent again at most twice,
-  and a 429 on an article page stops that call's decoding. The note says how long the call waited and why links were
-  not decoded. Nothing is cached.
+  request for its `Retry-After` (at most 5 minutes), or 2 s then 4 s; the search and the decoding request are sent
+  again at most twice, and a 429 on an article page stops that call's decoding. A request that has not answered
+  shortly before the call's limit is given up, so a hung article page or decoding request leaves the headlines. The
+  note says how long the call waited and why links were not decoded. Nothing is cached.
 
 Neither search needs `start`. A search result is never evidence: open the page itself. Search calls are logged to
 `logs/search-YYYY-MM-DD.jsonl`, and so is each 429 from Google (`type: "google_429"`): which request it was

@@ -33,7 +33,7 @@ function google({ consent = [], fail = false, rss = RSS, answer } = {}) {
   const fetchFn = async (url, init = {}) => {
     calls.push({ url, init });
     const headers = new Headers();
-    const special = answer?.(url, calls);
+    const special = answer?.(url, calls, init);
     if (special) return special;
     if (url.startsWith(RSS_SEARCH)) return { ok: !fail, status: fail ? 503 : 200, headers, text: async () => rss };
     if (url.startsWith(RSS_ARTICLE)) {
@@ -214,4 +214,28 @@ test("each 429 is logged with which request it was and the daemon's requests to 
     { type: "google_429", request: "article", attempt: 1, retry_after_ms: null, pause_ms: 2000,
       sent_in_window: 3, window_ms: 12_000, sent_last_minute: 3, sent_last_10_minutes: 3 },
   ]);
+});
+
+test("an article page that hangs is given up before the call's limit: the headlines come back, the other link decodes", async () => {
+  // A real clock: pages go out by 1 s, must answer by 2 s; the decoding request goes out by 3 s.
+  const limiter = rateLimiter({ requests: 100, windowMs: 2000 });
+  const started = Date.now();
+  const hang = (init) => new Promise((_, fail) => init.signal.addEventListener("abort", () => fail(init.signal.reason)));
+  const g = google({ rss: manyItems(2), answer: (url, calls, init) => url.includes("CBMi0000") ? hang(init)
+    : url === BATCHEXECUTE ? { ok: true, status: 200, headers: new Headers(), text: async () => batch([["1", WSJ]]) } : null });
+  const out = await googleNews(g.fetchFn, { ...RANGE, decode: 2 }, { limiter, deadline: started + 8000 });
+  assert.ok(Date.now() - started < 4000, `${Date.now() - started} ms`);
+  assert.deepEqual(out.items.map((i) => i.url), [null, WSJ]);
+  assert.match(out.note, /an article page did not answer before the call's limit/);
+});
+
+test("Google's Retry-After pauses the daemon for at most 5 minutes, and the error says the wait is Google's", async () => {
+  const lines = [];
+  const { limiter, deadline } = limits();
+  const g = google({ answer: (url, calls) => calls.length === 1 ? tooMany({ "retry-after": "86400" }) : null });
+  await assert.rejects(googleNews(g.fetchFn, RANGE, { limiter, deadline, log: (line) => lines.push(line) }),
+    /Google News answered HTTP 429 \(too many requests\), and this daemon holds every request to it for the pause Google asked: try again in 300 s/);
+  assert.deepEqual([lines[0].retry_after_ms, lines[0].pause_ms], [86_400_000, 300_000]);
+  const later = await googleNews(g.fetchFn, { ...RANGE, decode: 0 }, { limiter, deadline: limiter.now() + 400_000 });
+  assert.equal(later.items.length, 3);   // the 12 Nov item is in RANGE too
 });
