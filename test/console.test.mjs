@@ -16,7 +16,8 @@ import { TEST_HOSTS, startFixtureSite } from "./fixture-site.mjs";
 
 const DAEMON = resolve(import.meta.dirname, "../src/daemon.mjs");
 const ISSUER = "http://ir.issuer.test";
-const LIMIT_MS = 12_000;
+// A browser's first call launches its Chrome within this limit: 12 s was too short on a loaded CI runner.
+const LIMIT_MS = 20_000;
 const KEY = "console-test-key";
 
 let site;
@@ -89,7 +90,12 @@ async function withBrowser(fn, { save = true } = {}) {
 }
 
 const run = (b, code) => call("browser_eval", { browser: b, code });
-const open = (b, url) => call("browse", { browser: b, action: "open", url });
+/** Open a page, failing the test when the open fails: a later check would only see an empty tab. */
+async function open(b, url) {
+  const r = await call("browse", { browser: b, action: "open", url });
+  assert.equal(r.error, false, r.text);
+  return r;
+}
 const events = (handle) => readFileSync(join(d.stateDir, "logs", `${handle}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
 const registry = (dir) => readFileSync(join(dir, "sources", "registry.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
 const alive = (pid) => {
@@ -202,7 +208,7 @@ test("a script over its limit is stopped, its browser killed and restarted; the 
       const started = Date.now();
       const [hang, read] = await Promise.all([run(b, code), call("browse", { browser: other, action: "text" })]);
       assert.equal(hang.error, true, code);
-      assert.match(hang.data.error, /ran over its 12 s limit and was stopped; your code and its browser were killed, and the browser restarts on the next call/);
+      assert.match(hang.data.error, /ran over its 20 s limit and was stopped; your code and its browser were killed, and the browser restarts on the next call/);
       assert.ok(Date.now() - started < LIMIT_MS + 8_000, code);
       assert.equal(alive(pid), false, "the browser was killed before the reply");
       assert.equal(read.error, false, read.text);
