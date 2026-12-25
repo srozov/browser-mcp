@@ -24,7 +24,7 @@ import { CODE_CHARS, DESCRIPTION, evaluate, killBrowser } from "./console.mjs";
 import { testLookup } from "./policy.mjs";
 import { checkProfileRoot, listProfiles } from "./profiles.mjs";
 import { search } from "./search.mjs";
-import { DECODE, EDITIONS, googleNews } from "./google-news.mjs";
+import { DECODE, EDITIONS, googleNews, googleNewsDecode } from "./google-news.mjs";
 
 function fail(message) {
   process.stderr.write(`browser-mcp: ${message}\n`);
@@ -84,7 +84,7 @@ function reply(value, isError = false) {
 }
 
 const TEST_LIMIT = Number(env.BROWSER_TEST_CALL_LIMIT_MS) || undefined;
-const SEARCH_LIMIT_MS = { search: TEST_LIMIT ?? 30_000, news_search: TEST_LIMIT ?? 60_000 };
+const SEARCH_LIMIT_MS = { search: TEST_LIMIT ?? 30_000, news_search: TEST_LIMIT ?? 60_000, news_decode: TEST_LIMIT ?? 60_000 };
 // A document's fetch and its pages can take minutes; a browse call's limit is the browsers' own.
 const ACQUIRE_LIMIT_MS = TEST_LIMIT ?? 360_000;
 
@@ -353,12 +353,12 @@ which site to search. Needs no browser. Each call has a ${SEARCH_LIMIT_MS.search
     `Google News' headlines for a query in one edition (${Object.keys(EDITIONS).join(", ")}; default US: its language and
 country), published between from and to (YYYY-MM-DD, UTC days). Returns up to 50 items, newest first: title, outlet,
 site (the outlet's address), published, url (the outlet's page) and google_url (Google's redirect). Only the first
-\`decode\` items' links are decoded to the outlet's page (default ${DECODE}, at most 50): raise it only when you need more
-pages, since every decoded link is a request to Google. A url is null where a link was not decoded, and the note says
-why: then find the outlet's page by its title. Google limits requests: every caller of this service shares one budget,
-so a call can wait for it, and the note says when it did or when decoding stopped early. Paywalled outlets are listed
-too. A headline is never evidence and is not the page: open or acquire the page before you say what it says. Needs no
-browser. Each call has a ${SEARCH_LIMIT_MS.news_search / 1000} s limit.`,
+\`decode\` items' links are decoded to the outlet's page (default ${DECODE}, at most 50). Every decoded link is a request
+to Google: rather than raise decode, pass the google_urls of the items you keep to news_decode. A url is null where a
+link was not decoded, and the note says why: then decode it, or find the outlet's page by its title. Google limits
+requests: every caller of this service shares one limit that spaces them out, so a call can wait for it, and the note
+says when it did or when decoding stopped early. Paywalled outlets are listed too. A headline is never evidence and is
+not the page: open or acquire the page before you say what it says. Needs no browser. Each call has a ${SEARCH_LIMIT_MS.news_search / 1000} s limit.`,
     { query: z.string().min(2), from: DAY, to: DAY, edition: z.enum(Object.keys(EDITIONS)).optional(),
       decode: z.number().int().min(0).max(50).optional() },
     async (args) => searchTool("news_search", args, (f, deadline) => {
@@ -366,6 +366,18 @@ browser. Each call has a ${SEARCH_LIMIT_MS.news_search / 1000} s limit.`,
       return googleNews(f, { ...args, edition: args.edition ?? "US" }, { deadline,
         log: (line) => searchLog({ tool: "news_search", args, ...line }) });
     }),
+  );
+  s.tool(
+    "news_decode",
+    `Decode Google News links (the google_url of news_search items, up to 50) to the outlet's pages: the items you keep
+from a news_search, rather than a higher decode there. Pass the edition you searched (default US). Returns, per link,
+google_url and url (the outlet's page), or url null and the reason; decoding stops after Google answers HTTP 429, and
+the links after it carry that reason. Its requests share news_search's limit: the note says when the call waited. A
+headline is never evidence: open or acquire the page. Needs no browser. Each call has a
+${SEARCH_LIMIT_MS.news_decode / 1000} s limit.`,
+    { google_urls: z.array(z.string().min(1)).min(1).max(50), edition: z.enum(Object.keys(EDITIONS)).optional() },
+    async (args) => searchTool("news_decode", args, (f, deadline) => googleNewsDecode(f, { ...args, edition: args.edition ?? "US" },
+      { deadline, log: (line) => searchLog({ tool: "news_decode", args, ...line }) })),
   );
   return s;
 }

@@ -831,6 +831,27 @@ test("news_search returns the range's decoded headlines without a browser", asyn
   assert.ok(news.length > 2 && news.every((e) => e.headers.cookie === "SOCS=CAI"));
 });
 
+test("news_decode decodes the links a caller keeps, without a browser, and logs its answered requests", async () => {
+  const { d, c } = await searcher();
+  const before = recorder.seen.length;
+  const kept = "https://news.google.com/rss/articles/CBMiKept?oc=5";
+  const r = await searched(c, "news_decode", { google_urls: [kept, "https://www.wsj.com/x"] });
+  assert.equal(r.error, false, r.text);
+  const out = JSON.parse(r.text);
+  assert.deepEqual(out.links, [{ google_url: kept, url: DECODED },
+    { google_url: "https://www.wsj.com/x", url: null, reason: "a link is not a Google News article" }]);
+  assert.equal(out.decoded, "1 of 2");
+  const news = recorder.seen.slice(before);
+  assert.deepEqual(news.map((e) => e.url.split("?")[0]), ["/rss/articles/CBMiKept", "/_/DotsSplashUi/data/batchexecute"]);
+  assert.equal(new URL(news[0].url, "http://x").searchParams.get("ceid"), "US:en");
+  const lines = readdirSync(join(d.stateDir, "logs")).filter((n) => n.startsWith("search-"))
+    .flatMap((n) => readFileSync(join(d.stateDir, "logs", n), "utf8").trim().split("\n").map((l) => JSON.parse(l)));
+  const answered = lines.find((l) => l.type === "google_answered");
+  assert.deepEqual([answered.tool, answered.by_sent_in_window], ["news_decode", { article: { 1: 1 }, decoding: { 2: 1 } }]);
+  assert.ok(lines.some((l) => l.type === "call" && l.tool === "news_decode" && l.ok));
+  assert.deepEqual(readdirSync(join(d.stateDir, "profiles")), []);
+});
+
 test("news_search refuses a day that is not on the calendar, and a range that ends before it starts", async () => {
   const { c } = await searcher();
   const before = recorder.seen.length;
@@ -958,5 +979,5 @@ test("the key is in no reply and no log line", async () => {
     .flatMap((n) => readFileSync(join(d.stateDir, "logs", n), "utf8").trim().split("\n").map((l) => JSON.parse(l))));
   assert.ok(lines.length >= 8);
   for (const l of lines.filter((l) => l.type === "call")) assert.ok(l.tool && l.args && typeof l.ok === "boolean" && typeof l.ms === "number");
-  assert.ok(lines.every((l) => ["call", "google_429"].includes(l.type)));
+  assert.ok(lines.every((l) => ["call", "google_429", "google_answered"].includes(l.type)));
 });
