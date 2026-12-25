@@ -979,5 +979,5 @@ test("the key is in no reply and no log line", async () => {
     .flatMap((n) => readFileSync(join(d.stateDir, "logs", n), "utf8").trim().split("\n").map((l) => JSON.parse(l))));
   assert.ok(lines.length >= 8);
   for (const l of lines.filter((l) => l.type === "call")) assert.ok(l.tool && l.args && typeof l.ok === "boolean" && typeof l.ms === "number");
-  assert.ok(lines.every((l) => ["call", "google_429"].includes(l.type)));
+  assert.ok(lines.every((l) => ["call", "google_429", "google_answered"].includes(l.type)));
 });
