@@ -121,7 +121,7 @@ const HISTORY_MS = 600_000;   // how far back `recent` counts, for the 429 log l
 
 /**
  * A request at least `intervalMs` after the one before, in the order they asked; after a 429, none goes out until the
- * pause ends. A request whose turn would come after `by` (the requests ahead of it each taking an interval) is not
+ * pause ends. A request whose turn would come after `by` (the requests ahead of it, halted ones not counted, each taking an interval) is not
  * sent: take throws RateLimited at once. A request whose `halt` is stopped while it waits is not sent either: take
  * returns false, and the ones behind it move up. Every waiter wakes at each turn, so a halt is seen within one.
  */
@@ -134,13 +134,14 @@ export function rateLimiter({ intervalMs }, { now = Date.now, sleep = (ms) => se
     now,
     intervalMs,
     async take(by, halt) {
-      const me = {};
+      const me = { halt };
       queue.push(me);
       try {
         for (;;) {
           if (halt?.stopped) return false;
           const next = Math.max(now(), resumeAt, last + intervalMs);
-          const ahead = queue.indexOf(me);
+          // A halted waiter ahead will not be sent: it leaves when it wakes, so it takes no turn.
+          const ahead = queue.slice(0, queue.indexOf(me)).filter((w) => !w.halt?.stopped).length;
           const t = next + ahead * intervalMs;
           if (t > by) throw new RateLimited(t - now(), resumeAt >= next);
           if (ahead === 0 && t <= now()) {
@@ -293,7 +294,7 @@ async function decode(ctx, items, count, edition) {
       return failed(`${e.google ? "Google's 429 pause" : "the rate limit"} left no time for the decoding request before the call's limit`);
     }
     if (e.name === "TimeoutError") return failed("the decoding request did not answer before the call's limit");
-    throw e;
+    return failed(String(e.message || e));   // only the links it carried: the others keep their own reasons
   }
   for (const { index } of pending) {
     items[index].url = urls.get(String(index)) ?? null;

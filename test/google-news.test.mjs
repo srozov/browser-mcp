@@ -160,6 +160,19 @@ test("the limit serves requests in the order they asked, and refuses at once one
   assert.deepEqual(order, [[0, 0], [1, 1000], [2, 2000]]);
 });
 
+test("the limit does not count halted requests ahead of a request: they take no turn", async () => {
+  const c = clock();
+  const limiter = rateLimiter({ intervalMs: 1000 }, c);
+  const start = c.now();
+  await limiter.take(start + 9000);   // the next turn is at 1 s
+  const halt = { stopped: false };
+  const halted = [0, 1, 2].map(() => limiter.take(start + 60_000, halt));
+  halt.stopped = true;   // another call's pages, stopped while they wait
+  assert.equal(await limiter.take(start + 2500), true);
+  assert.equal(c.now() - start, 1000);
+  assert.deepEqual(await Promise.all(halted), [false, false, false]);
+});
+
 test("calls at once share the limit: no two requests go closer together than the interval, and the waits are in the notes", async () => {
   const c = clock();
   const limiter = rateLimiter({ intervalMs: 1200 }, c);
@@ -297,6 +310,16 @@ test("news_decode returns each link's outlet URL, or null and the reason, asking
   assert.equal(out.note, undefined);
   assert.equal(articles(g.calls).length, 2, "the outlet's own link was not sent to Google");
   assert.equal(new URL(articles(g.calls)[0].url).searchParams.get("ceid"), "GB:en");
+});
+
+test("news_decode: a decoding request that fails gives its reason to the links it carried, the others keep their own", async () => {
+  const link = `https://news.google.com/rss/articles/${ids[0]}?oc=5`;
+  const g = google({ answer: (url) => { if (url === BATCHEXECUTE) throw new TypeError("fetch failed"); } });
+  const out = await googleNewsDecode(g.fetchFn, { google_urls: ["https://www.wsj.com/x", link], edition: "US" }, limits());
+  assert.deepEqual(out.links, [
+    { google_url: "https://www.wsj.com/x", url: null, reason: "a link is not a Google News article" },
+    { google_url: link, url: null, reason: "fetch failed" },
+  ]);
 });
 
 test("news_decode stops after an article page answers 429: the links after it are not asked and carry its reason", async () => {
