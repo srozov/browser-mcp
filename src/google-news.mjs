@@ -221,9 +221,10 @@ function retryAfter(response, now) {
 // `backoffMs` (2 s), then twice that, and the request goes again at most `retries` times; the last answer is returned,
 // a 429 included, and ctx.refusals counts the call's 429s. Each 429 is logged with the daemon's requests to Google
 // before it, since Google publishes no threshold and the budget is tuned from these lines. The call's time spent
-// waiting (wall-clock, its parallel requests counted once) goes to ctx.queuedMs. `kind` names the request in the log: search, article or decoding. Every other answer is counted in
-// ctx.answered by kind and by the requests sent in the 12 s before, for the call's google_answered line. With `halt`,
-// a request whose turn comes after halt.stopped was set is not sent: send returns null.
+// waiting (wall-clock, its parallel requests counted once) goes to ctx.queuedMs. `kind` names the request in the log:
+// search, article or decoding. Every other answer is counted in ctx.answered by kind and by the requests sent in the
+// 12 s before, for the call's google_answered line. With `halt`, a request whose turn comes after halt.stopped was set
+// is not sent: send returns null.
 async function send(ctx, kind, url, init, { by, answerBy, retries = 0, halt, backoffMs = BACKOFF_MS }) {
   for (let attempt = 0; ; attempt++) {
     if (ctx.waiting++ === 0) ctx.waitStart = ctx.limiter.now();
@@ -287,10 +288,11 @@ async function signatureOf(ctx, id, edition, limits) {
 // link left with url null to why, in the order the reasons were found. Once Google sends one article page elsewhere, or
 // answers the call's second 429, the rest are not asked, even the pages already waiting for the limit; after its first
 // 429 the others go on. Once the rate limit leaves a page no time, the links after it are not asked, while the pages
-// ahead of it in the limit's queue still go. A link not asked carries the reason it stopped for. The article pages stop being sent one interval before the decoding request's own cutoff, so for a
-// lone call the limit lets the decoding request go; under many queued calls, requests queued ahead of it can still
-// push it past its cutoff. A page that has not answered a second before the decoding request's cutoff is given up,
-// so a hung page does not cost the call its headlines or the other links.
+// ahead of it in the limit's queue still go. A link not asked carries the reason it stopped for. The article pages stop
+// being sent one interval before the decoding request's own cutoff, so for a lone call the limit lets the decoding
+// request go; under many queued calls, requests queued ahead of it can still push it past its cutoff. A page that has
+// not answered a second before the decoding request's cutoff is given up, so a hung page does not cost the call its
+// headlines or the other links.
 async function decode(ctx, items, count, editionOf) {
   const pending = [];
   const reasons = new Map();
