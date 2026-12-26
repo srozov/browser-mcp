@@ -52,8 +52,9 @@ reading a news article"), never by the private project it came from.
      `browser.downloads` holds the source_id), `close`; `profiles` (`["a"]`), `start {profile: "a"}`,
      `browse open`, a second `start {profile: "a"}` fails naming the first, `close`; then `search` on a query,
      `news_search` on a query and a recent day range (the first 3 links decoded, the note naming the rest and
-     `news_decode`) and again with `decode: 0` (no link decoded), `news_decode` on two of the first call's undecoded
-     `google_url`s (each with its outlet's `url`), with no `start`; the search log has a `google_answered` line per
+     `news_decode`) and again with `decode: 0` (no link decoded), `news_decode` on the `id`s of two of the first call's
+     undecoded items (each with its title and its outlet's `url`), on one of their `google_url`s, and on one of those
+     ids with a character changed (its reason says to search again), with no `start`; the search log has a `google_answered` line per
      news call;
   5. stop the daemon with Ctrl-C;
   6. check that `pgrep -f <state dir>` and `pgrep -f <checkout>/src/console-child.mjs` print nothing, no Xvfb

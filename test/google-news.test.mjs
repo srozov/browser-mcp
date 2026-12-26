@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
-import { BATCHEXECUTE, CONSENT, DECODE, RATE, RSS_ARTICLE, RSS_SEARCH, RateLimited, articleId, batchBody, googleNews, googleNewsDecode, parseBatch, rateLimiter } from "../src/google-news.mjs";
+import { BATCHEXECUTE, CONSENT, DECODE, RATE, RSS_ARTICLE, RSS_SEARCH, RateLimited, UNKNOWN_ID, articleId, batchBody, googleNews, googleNewsDecode, idMap, parseBatch, rateLimiter } from "../src/google-news.mjs";
 
 // Google News' RSS search for "Example Widgets AG" (recorded 2026-11-19, names invented), cut to three items: 17 Nov (WSJ), 16 Nov (Reuters), 12 Nov (NPR).
 const RSS = readFileSync(resolve(import.meta.dirname, "./fixtures/news/google-news-search.xml"), "utf8");
@@ -25,13 +25,21 @@ function clock() {
   };
   return { now, sleep };
 }
-// A limiter on a clock of its own, with the deadline a 60 s call would have.
+// A limiter on a clock of its own, with the deadline a 60 s call would have, and an id map of its own.
 function limits(rate = { intervalMs: 1 }) {
   const c = clock();
   const limiter = rateLimiter(rate, c);
-  return { limiter, deadline: c.now() + 60_000 };
+  return { limiter, deadline: c.now() + 60_000, map: idMap({ ttlMs: 3_600_000, max: 100 }, c) };
 }
 const tooMany = (headers = {}) => ({ ok: false, status: 429, headers: new Headers(headers), text: async () => "" });
+// A decoding answer with an outlet URL for every article id the request carried: https://outlet.test/<id>.
+const echoBatch = (init) => {
+  const [envelopes] = JSON.parse(decodeURIComponent(init.body.replace(/^f\.req=/, "")));
+  const pairs = envelopes.map((e) => [e[3], `https://outlet.test/${JSON.parse(e[1])[2]}`]);
+  return { ok: true, status: 200, headers: new Headers(), text: async () => batch(pairs) };
+};
+// The article id of a request to an article page.
+const pageId = (c) => new URL(c.url).pathname.split("/").at(-1);
 
 function google({ consent = [], fail = false, rss = RSS, answer } = {}) {
   const calls = [];
@@ -122,7 +130,7 @@ test("only the first decode links are decoded, three by default; decode 0 asks G
   let out = await googleNews(g.fetchFn, RANGE, limits());
   assert.equal(out.items.length, 30);
   assert.deepEqual(articles(g.calls).map((c) => new URL(c.url).pathname.split("/").at(-1)), ["CBMi0000", "CBMi0001", "CBMi0002"]);
-  assert.match(out.note, /the 27 links after the first 3 were not decoded \(decode: 3; raise it, or pass the ones you keep to news_decode\)/);
+  assert.match(out.note, /the 27 links after the first 3 were not decoded \(decode: 3; pass the ids of the ones you keep to news_decode\)/);
   g = google({ rss: manyItems(30) });
   out = await googleNews(g.fetchFn, { ...RANGE, decode: 10 }, limits());
   assert.equal(articles(g.calls).length, 10);
@@ -173,12 +181,14 @@ test("the limit does not count halted requests ahead of a request: they take no 
   assert.deepEqual(await Promise.all(halted), [false, false, false]);
 });
 
-test("calls at once share the limit: no two requests go closer together than the interval, and the waits are in the notes", async () => {
+test("calls at once share the limit: no two requests go closer together than the interval, a 429's retry included, and the waits are in the notes", async () => {
   const c = clock();
   const limiter = rateLimiter({ intervalMs: 1200 }, c);
   const deadline = c.now() + 60_000;
   const at = [];
-  const fetchFn = google({ rss: manyItems(5) }).fetchFn;
+  // The first request for one page is answered 429: it is asked again after the pause, within the spacing.
+  const fetchFn = google({ rss: manyItems(5), answer: (url, calls) => url.includes("CBMi0001")
+    && calls.filter((x) => x.url.includes("CBMi0001")).length === 1 ? tooMany() : null }).fetchFn;
   const timed = (url, init) => { at.push(c.now()); return fetchFn(url, init); };
   const link = (i) => `https://news.google.com/rss/articles/CBMi000${i}?oc=5`;
   const [a, b, d] = await Promise.all([
@@ -186,7 +196,7 @@ test("calls at once share the limit: no two requests go closer together than the
     googleNews(timed, { ...RANGE, decode: 5 }, { limiter, deadline }),
     googleNewsDecode(timed, { google_urls: [link(3), link(4)], edition: "US" }, { limiter, deadline }),
   ]);
-  assert.equal(at.length, (1 + 3 + 1) + (1 + 5 + 1) + (2 + 1));
+  assert.equal(at.length, (1 + 3 + 1) + (1 + 5 + 1) + (2 + 1) + 1);
   const gaps = at.slice(1).map((t, i) => t - at[i]);
   assert.ok(gaps.every((g) => g >= 1200), `gaps ${gaps}`);
   for (const out of [a, b, d]) assert.match(out.note, /the call waited \d+ s for the daemon's news\.google\.com rate limit/);
@@ -206,24 +216,50 @@ test("a search answered 429 waits out Retry-After and goes again; three 429s fai
   assert.equal(g.calls.length, 3);   // without Retry-After: 2 s, then 4 s
 });
 
-test("an article page answered 429 stops the decoding: the rest are not asked, the ones found still decode", async () => {
-  const g = google({ rss: manyItems(20), answer: (url) => url.includes("CBMi0002") ? tooMany() : null });
-  const out = await googleNews(g.fetchFn, { ...RANGE, decode: 20 }, limits());
-  assert.equal(articles(g.calls).length, 3);
-  assert.ok(g.calls.some((c) => c.url === BATCHEXECUTE), "the signatures found are still decoded");
-  assert.equal(out.items[0].url, WSJ);
-  assert.match(out.note, /an article page answered HTTP 429, so decoding stopped there/);
+test("one article page answered 429 in a call: it is asked again after the 10 s pause, the others go on, and every link decodes", async () => {
+  const c = clock();
+  const limiter = rateLimiter({ intervalMs: 1000 }, c);
+  const at = new Map();
+  let refusedAt;
+  const g = google({ rss: manyItems(6), answer: (url, calls, init) => {
+    at.set(calls.length - 1, c.now());
+    if (url === BATCHEXECUTE) return echoBatch(init);
+    if (url.includes("CBMi0002") && refusedAt === undefined) {
+      refusedAt = c.now();
+      return tooMany();
+    }
+    return null;
+  } });
+  const out = await googleNews(g.fetchFn, { ...RANGE, decode: 6 }, { limiter, deadline: c.now() + 60_000, map: idMap({ ttlMs: 3_600_000, max: 100 }, c) });
+  const pages = articles(g.calls).map(pageId);
+  assert.equal(pages.length, 7);
+  assert.deepEqual(pages.filter((id) => id === "CBMi0002").length, 2, "the refused page was asked once more");
+  const retried = g.calls.findLastIndex((x) => x.url.includes("CBMi0002"));
+  assert.ok(at.get(retried) - refusedAt >= 10_000, "after the pause");
+  assert.deepEqual(out.items.map((i) => i.url), out.items.map((i) => `https://outlet.test/${articleId(i.google_url)}`));
+  assert.equal(out.decoded, "6 of 6");
+  assert.doesNotMatch(out.note, /did not decode/);
 });
 
-test("an article page answered 429 stops the pages still waiting for the limit: none of them goes out after it", async () => {
+test("a second 429 in a call stops the decoding: the pages still waiting for the limit are not sent", async () => {
   // The search goes at once and the first page 300 ms later; the other workers wait their turn. The first page
-  // answers 429 (Retry-After 0, so the test does not sit out the pause); the waiting pages must then not be asked.
+  // answers 429 (Retry-After 0, so the test does not sit out the pause) and goes to the back of the queue; the next
+  // page answers 429 too, and then no waiting page, the first one's retry included, may be asked.
   const limiter = rateLimiter({ intervalMs: 300 });
-  const g = google({ rss: manyItems(10), answer: (url) => url.includes("CBMi0000") ? tooMany({ "retry-after": "0" }) : null });
+  const g = google({ rss: manyItems(10), answer: (url) => /CBMi000[01]/.test(url) ? tooMany({ "retry-after": "0" }) : null });
   const out = await googleNews(g.fetchFn, { ...RANGE, decode: 10 }, { limiter, deadline: Date.now() + 60_000 });
-  assert.deepEqual(articles(g.calls).map((c) => new URL(c.url).pathname.split("/").at(-1)), ["CBMi0000"]);
-  assert.equal(limiter.recent(60_000), 2, "the pages not sent took no turn: the search and the first page did");
-  assert.match(out.note, /^10 links did not decode \(an article page answered HTTP 429, so decoding stopped there\)/);
+  assert.deepEqual(articles(g.calls).map(pageId), ["CBMi0000", "CBMi0001"]);
+  assert.ok(!g.calls.some((x) => x.url === BATCHEXECUTE));
+  assert.equal(limiter.recent(60_000), 3, "the pages not sent took no turn: the search and two pages did");
+  assert.match(out.note, /^10 links did not decode \(a second request in this call answered HTTP 429, so decoding stopped there\)/);
+});
+
+test("an article page answered HTTP 400 says the link is not a search's, and the others still decode", async () => {
+  const g = google({ rss: manyItems(2), answer: (url, calls, init) => url === BATCHEXECUTE ? echoBatch(init)
+    : url.includes("CBMi0000") ? { ok: false, status: 400, headers: new Headers(), text: async () => "" } : null });
+  const out = await googleNews(g.fetchFn, { ...RANGE, decode: 2 }, limits());
+  assert.deepEqual(out.items.map((i) => i.url), [null, "https://outlet.test/CBMi0001"]);
+  assert.match(out.note, /^1 links did not decode \(the article page answered HTTP 400: not a link from a search; use the item's id\)/);
 });
 
 test("a search the limit cannot fit before the call's limit fails at once; decoding stops when time runs short", async () => {
@@ -241,7 +277,7 @@ test("a search the limit cannot fit before the call's limit fails at once; decod
   assert.match(out.note, /waited 45 s/);
 });
 
-test("each 429 is logged with which request it was and the daemon's requests to Google before it", async () => {
+test("each 429 is logged with which request it was and the daemon's requests to Google before it; a search's 429 counts toward the call's two", async () => {
   const lines = [];
   const { limiter, deadline } = limits({ intervalMs: 1000 });
   const g = google({ rss: manyItems(3), answer: (url, calls) => (url.startsWith(RSS_SEARCH) && calls.length === 1)
@@ -250,7 +286,7 @@ test("each 429 is logged with which request it was and the daemon's requests to 
   assert.deepEqual(lines, [
     { type: "google_429", request: "search", attempt: 1, retry_after_ms: 3000, pause_ms: 3000,
       sent_in_window: 1, window_ms: 12_000, interval_ms: 1000, sent_last_minute: 1, sent_last_10_minutes: 1 },
-    { type: "google_429", request: "article", attempt: 1, retry_after_ms: null, pause_ms: 2000,
+    { type: "google_429", request: "article", attempt: 1, retry_after_ms: null, pause_ms: 10_000,
       sent_in_window: 3, window_ms: 12_000, interval_ms: 1000, sent_last_minute: 3, sent_last_10_minutes: 3 },
     { type: "google_answered", by_sent_in_window: { search: { 2: 1 } }, window_ms: 12_000, interval_ms: 1000 },
   ]);
@@ -322,14 +358,69 @@ test("news_decode: a decoding request that fails gives its reason to the links i
   ]);
 });
 
-test("news_decode stops after an article page answers 429: the links after it are not asked and carry its reason", async () => {
-  // A request every second, so the first page's 429 comes back before the second page's turn.
+test("news_decode stops at a call's second 429: the links not asked carry its reason, the waiting pages are not sent", async () => {
+  // A request every second: the first page's 429 pauses everything 10 s and sends it to the back of the queue; the
+  // second page, next in the queue, answers 429 too.
   const links = Array.from({ length: 6 }, (_, i) => `https://news.google.com/rss/articles/CBMi000${i}?oc=5`);
-  const g = google({ answer: (url) => url.includes("CBMi0000") ? tooMany() : null });
+  const g = google({ answer: (url) => /CBMi000[01]/.test(url) ? tooMany() : null });
   const out = await googleNewsDecode(g.fetchFn, { google_urls: links, edition: "US" }, limits({ intervalMs: 1000 }));
-  assert.equal(articles(g.calls).length, 1);
+  assert.deepEqual(articles(g.calls).map(pageId), ["CBMi0000", "CBMi0001"]);
   assert.ok(!g.calls.some((c) => c.url === BATCHEXECUTE));
-  assert.deepEqual(out.links.map((l) => [l.url, l.reason]), links.map(() => [null, "an article page answered HTTP 429, so decoding stopped there"]));
+  assert.deepEqual(out.links.map((l) => [l.url, l.reason]), links.map(() => [null, "a second request in this call answered HTTP 429, so decoding stopped there"]));
+});
+
+test("a search's ids decode to the same outlet URLs as its google_urls, each with its item's title, in the search's edition", async () => {
+  const opts = limits();
+  const g = google({ rss: manyItems(4), answer: (url, calls, init) => url === BATCHEXECUTE ? echoBatch(init) : null });
+  const found = await googleNews(g.fetchFn, { ...RANGE, edition: "DE", decode: 0 }, opts);
+  assert.ok(found.items.every((i) => /^[0-9a-f]{8}$/.test(i.id)));
+  assert.equal(new Set(found.items.map((i) => i.id)).size, 4);
+  assert.deepEqual(Object.keys(found.items[0]), ["id", "title", "outlet", "site", "published", "url", "google_url"]);
+  const [byId, byLink] = [await googleNewsDecode(g.fetchFn, { ids: found.items.map((i) => i.id), edition: "US" }, opts),
+    await googleNewsDecode(g.fetchFn, { google_urls: found.items.map((i) => i.google_url), edition: "DE" }, opts)];
+  assert.deepEqual(byId.links.map((l) => l.url), byLink.links.map((l) => l.url));
+  assert.ok(byId.links.every((l) => l.url?.startsWith("https://outlet.test/CBMi")));
+  assert.deepEqual(byId.links, found.items.map((i) => ({ id: i.id, title: i.title, url: `https://outlet.test/${articleId(i.google_url)}` })));
+  assert.equal(byId.decoded, "4 of 4");
+  // The ids' pages were asked in the search's edition, not the call's.
+  assert.ok(articles(g.calls).every((x) => new URL(x.url).searchParams.get("ceid") === "DE:de"));
+});
+
+test("an unknown id, or one with a character changed, gets the search-again reason and costs no request", async () => {
+  const opts = limits();
+  const g = google({ rss: manyItems(2), answer: (url, calls, init) => url === BATCHEXECUTE ? echoBatch(init) : null });
+  const [kept] = (await googleNews(g.fetchFn, { ...RANGE, decode: 0 }, opts)).items;
+  const changed = kept.id.slice(0, -1) + (kept.id.at(-1) === "0" ? "1" : "0");
+  const before = g.calls.length;
+  const none = await googleNewsDecode(g.fetchFn, { ids: [changed, "a7"], edition: "US" }, opts);
+  assert.equal(g.calls.length, before, "nothing was asked of Google");
+  assert.deepEqual(none.links, [{ id: changed, url: null, reason: UNKNOWN_ID }, { id: "a7", url: null, reason: UNKNOWN_ID }]);
+  assert.match(UNKNOWN_ID, /run news_search again/);
+  const mixed = await googleNewsDecode(g.fetchFn, { ids: [changed, kept.id], edition: "US" }, opts);
+  assert.deepEqual(mixed.links.map((l) => [l.id, l.url]), [[changed, null], [kept.id, "https://outlet.test/CBMi0000"]]);
+  assert.equal(articles(g.calls.slice(before)).length, 1);
+  await assert.rejects(googleNewsDecode(g.fetchFn, { edition: "US" }, opts), /pass the ids of news_search items, or google_urls/);
+});
+
+test("the id map forgets the oldest ids over its limit and those past their time, and draws again an id in use", () => {
+  const c = clock();
+  let t = 0;
+  const map = idMap({ ttlMs: 10_000, max: 3 }, { now: c.now, draw: () => ["aaaaaaaa", "aaaaaaaa", "bbbbbbbb", "cccccccc", "dddddddd"][t++] });
+  const add = (n) => map.add({ google_url: `https://news.google.com/rss/articles/CBMi${n}`, edition: "US", title: `Story ${n}` });
+  assert.deepEqual([add(1), add(2)], ["aaaaaaaa", "bbbbbbbb"], "the second draw was in use, so it was drawn again");
+  add(3);
+  assert.deepEqual(map.get("aaaaaaaa"), { google_url: "https://news.google.com/rss/articles/CBMi1", edition: "US", title: "Story 1", at: c.now() });
+  add(4);
+  assert.equal(map.size, 3);
+  assert.equal(map.get("aaaaaaaa"), null, "the oldest went over the limit");
+  assert.equal(map.get("bbbbbbbb").title, "Story 2");
+  const d = clock();
+  const timed = idMap({ ttlMs: 10_000, max: 3 }, d);
+  const id = timed.add({ google_url: "x", edition: "US", title: "Old" });
+  return d.sleep(10_000).then(() => {
+    assert.equal(timed.get(id), null, "past its time");
+    assert.equal(timed.size, 0);
+  });
 });
 
 test("news_decode keeps the call's limit: a page the limit would send past it is not sent, and its reason says why", async () => {
