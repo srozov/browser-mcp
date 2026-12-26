@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { UNKNOWN_ID } from "../src/google-news.mjs";
 import { TEST_HOSTS, startFixtureSite } from "./fixture-site.mjs";
 
 const DAEMON = resolve(import.meta.dirname, "../src/daemon.mjs");
@@ -850,6 +851,26 @@ test("news_decode decodes the links a caller keeps, without a browser, and logs 
   assert.deepEqual([answered.tool, answered.by_sent_in_window], ["news_decode", { article: { 1: 1 }, decoding: { 2: 1 } }]);
   assert.ok(lines.some((l) => l.type === "call" && l.tool === "news_decode" && l.ok));
   assert.deepEqual(readdirSync(join(d.stateDir, "profiles")), []);
+});
+
+test("news_decode decodes a news_search item by its id, with its title; an unknown id and an empty call ask Google nothing", async () => {
+  const { c } = await searcher();
+  const found = JSON.parse((await searched(c, "news_search", { query: "Example Widgets AG", from: "2026-11-13", to: "2026-11-18", decode: 0 })).text);
+  const kept = found.items[1];
+  assert.match(kept.id, /^[0-9a-f]{8}$/);
+  const before = recorder.seen.length;
+  const r = await searched(c, "news_decode", { ids: [kept.id, "0000000z"] });
+  assert.equal(r.error, false, r.text);
+  const out = JSON.parse(r.text);
+  assert.deepEqual(out.links[0], { id: kept.id, title: kept.title, url: DECODED });
+  assert.deepEqual([out.links[1].url, out.links[1].reason], [null, UNKNOWN_ID]);
+  assert.equal(out.decoded, "1 of 2");
+  const news = recorder.seen.slice(before);
+  assert.deepEqual(news.map((e) => e.url.split("?")[0]), [new URL(kept.google_url).pathname, "/_/DotsSplashUi/data/batchexecute"]);
+  const empty = await searched(c, "news_decode", {});
+  assert.equal(empty.error, true);
+  assert.match(empty.text, /pass ids \(of news_search items\) or google_urls/);
+  assert.equal(recorder.seen.length, before + news.length, "the empty call asked Google nothing");
 });
 
 test("news_search refuses a day that is not on the calendar, and a range that ends before it starts", async () => {

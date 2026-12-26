@@ -129,19 +129,27 @@ Tools:
   listed too. No browser.
 - `search {query}`: up to 10 web results (title, url, snippet, date) through MiniMax; 30 s limit; no browser.
 - `news_search {query, from, to, edition?, decode?}`: Google News headlines in the day range, newest first, at most
-  50, each with its `google_url`; the first `decode` (default 3, at most 50) also with the outlet's decoded URL, the
-  others with `url: null`. Editions: CH, US, GB, DE, AT, FR, HK, CN, RU (default US); 60 s limit; no browser.
-- `news_decode {google_urls, edition?}`: decodes up to 50 `google_url`s (the items a caller keeps from
-  `news_search`) to the outlet's pages: per link `url`, or `url: null` and the `reason`. 60 s limit; no browser.
+  50, each with a short `id` (8 hex characters) and its `google_url`; the first `decode` (default 3, at most 50) also
+  with the outlet's decoded URL, the others with `url: null`. Editions: CH, US, GB, DE, AT, FR, HK, CN, RU (default
+  US); 60 s limit; no browser.
+- `news_decode {ids?, google_urls?, edition?}`: decodes up to 50 links in all to the outlet's pages: the `id`s of the
+  items a caller keeps from `news_search` (each answered with its `title`), or Google News links from elsewhere
+  (asked in `edition`, default US). Per link `url`, or `url: null` and the `reason`; an unknown id is not asked, and
+  its reason says to search again. 60 s limit; no browser.
+
+  The daemon keeps each id's link, edition and title in memory for 6 hours, at most 10,000 ids (the oldest go first),
+  and forgets them on a restart. Callers repeat an id rather than Google's link, 200 characters and more, which
+  language models miscopied. No search or decoding is answered from it.
 
   Every request to news.google.com, from either tool, goes through one rate limit the whole daemon shares: one
   request at a time, at least 1.2 s after the one before, in the order they asked, so a default `news_search` (the
   search, 3 article pages, the decoding request) spends about 5 s on it. A request waits for its turn within the
   call's limit; one whose turn would come too late is not sent. A 429 pauses every request for its `Retry-After` (at
-  most 5 minutes), or 2 s then 4 s; the search and the decoding request are sent again at most twice, and a 429 on
-  an article page stops that call's decoding. A request that has not answered shortly before the call's limit is
-  given up, so a hung article page or decoding request leaves the headlines. The note says how long the call waited
-  and why links were not decoded. Nothing is cached.
+  most 5 minutes), or else 2 s then 4 s for the search and the decoding request, which are sent again at most twice.
+  An article page answered 429 pauses every request for 10 s (or its `Retry-After`); if it is the call's first 429,
+  the page is asked once more and the others go on, and a second 429 in the call stops its decoding. A request that
+  has not answered shortly before the call's limit is given up, so a hung article page or decoding request leaves
+  the headlines. The note says how long the call waited and why links were not decoded. Nothing is cached.
 
 Neither search needs `start`. A search result is never evidence: open the page itself. Search calls are logged to
 `logs/search-YYYY-MM-DD.jsonl`, and so is each 429 from Google (`type: "google_429"`): which request it was

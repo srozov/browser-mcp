@@ -4,10 +4,11 @@
 // article's /rss/articles/ page carries a signature and a timestamp, and one batchexecute POST turns them into the
 // outlet's URL. In Europe Google first shows a visitor its cookie-consent page; every request answers it as "Reject
 // all" does in a browser, with Google's SOCS cookie (without it no link decoded). A link that does not decode keeps
-// url null; the item still carries google_url. Links a caller keeps are decoded later with googleNewsDecode. Every
-// request to Google goes through one rate limit the whole daemon shares, and backs off on HTTP 429. Pure over an
-// injected fetch, so it is tested without the network.
+// url null; the item still carries google_url. Each item gets a short id, and links a caller keeps are decoded later
+// with googleNewsDecode, by id. Every request to Google goes through one rate limit the whole daemon shares, and backs
+// off on HTTP 429. Pure over an injected fetch, so it is tested without the network.
 
+import { randomBytes } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 
 export const RSS_SEARCH = "https://news.google.com/rss/search";
@@ -103,6 +104,7 @@ export const RATE = { intervalMs: 1_200 };
 const WINDOW_MS = 12_000;   // the log's sent_in_window: the requests of the last 12 s
 const RETRIES = 2;          // a search or decoding request answered 429 is sent again at most twice
 const BACKOFF_MS = 2_000;   // without Retry-After: 2 s, then 4 s
+const PAGE_PAUSE_MS = 10_000;   // an article page's 429 without Retry-After: the call's first is asked again after it
 const MAX_PAUSE_MS = 300_000;   // a Retry-After of a day would stop every news_search until a restart
 const ANSWER_MS = 5_000;    // the search and the decoding request are sent this long before the call's limit
 const MARGIN_MS = 1_000;    // and a request that has not answered this long before it is given up, so the reply goes out
@@ -168,6 +170,43 @@ export function rateLimiter({ intervalMs }, { now = Date.now, sleep = (ms) => se
 
 export const NEWS_LIMITER = rateLimiter(RATE);
 
+// The items' ids: a caller passes a search's ids to news_decode rather than repeat Google's links, 200 characters and
+// more, which language models miscopied. Random, so a mistyped id is unknown rather than another item's; 8 hex
+// characters, as a search returns up to 50 and the caller repeats them. Only id → link, edition and title, for some
+// hours: never a search's answer.
+export const IDS = { ttlMs: 6 * 3_600_000, max: 10_000 };
+export const UNKNOWN_ID = `no item has this id: it is mistyped, or older than ${IDS.ttlMs / 3_600_000} hours or than the \
+service's last restart; run news_search again and pass its ids`;
+
+/** The ids of the items searched, oldest first: one older than `ttlMs`, or the oldest over `max`, is forgotten. */
+export function idMap({ ttlMs, max }, { now = Date.now, draw = () => randomBytes(4).toString("hex") } = {}) {
+  const entries = new Map();   // id → { google_url, edition, title, at }, in the order added
+  const forget = () => {
+    for (const [id, entry] of entries) {
+      if (entries.size <= max && entry.at > now() - ttlMs) break;
+      entries.delete(id);
+    }
+  };
+  return {
+    add({ google_url, edition, title }) {
+      let id;
+      do id = draw(); while (entries.has(id));
+      entries.set(id, { google_url, edition, title, at: now() });
+      forget();
+      return id;
+    },
+    get(id) {
+      forget();
+      return entries.get(id) ?? null;
+    },
+    get size() {
+      return entries.size;
+    },
+  };
+}
+
+export const NEWS_IDS = idMap(IDS);
+
 // Retry-After in seconds or as an HTTP date, in ms; null without one.
 function retryAfter(response, now) {
   const value = response.headers?.get?.("retry-after");
@@ -178,14 +217,14 @@ function retryAfter(response, now) {
 }
 
 // One request within the shared limit, sent by `by` at the latest and given up (a TimeoutError) when it has not
-// answered by `answerBy`. A 429 pauses every caller's requests for its Retry-After (at most 5 minutes), or else 2 s
-// then 4 s, and the request goes again at most `retries` times; the last answer is returned, a 429 included. Each 429
-// is logged with the daemon's requests to Google before it, since Google publishes no threshold and the budget is
-// tuned from these lines. The call's time spent waiting (wall-clock, its parallel requests counted once) goes to
-// ctx.queuedMs. `kind` names the request in the log: search, article or decoding. Every other answer is counted in
+// answered by `answerBy`. A 429 pauses every caller's requests for its Retry-After (at most 5 minutes), or else
+// `backoffMs` (2 s), then twice that, and the request goes again at most `retries` times; the last answer is returned,
+// a 429 included, and ctx.refusals counts the call's 429s. Each 429 is logged with the daemon's requests to Google
+// before it, since Google publishes no threshold and the budget is tuned from these lines. The call's time spent
+// waiting (wall-clock, its parallel requests counted once) goes to ctx.queuedMs. `kind` names the request in the log: search, article or decoding. Every other answer is counted in
 // ctx.answered by kind and by the requests sent in the 12 s before, for the call's google_answered line. With `halt`,
 // a request whose turn comes after halt.stopped was set is not sent: send returns null.
-async function send(ctx, kind, url, init, { by, answerBy, retries = 0, halt }) {
+async function send(ctx, kind, url, init, { by, answerBy, retries = 0, halt, backoffMs = BACKOFF_MS }) {
   for (let attempt = 0; ; attempt++) {
     if (ctx.waiting++ === 0) ctx.waitStart = ctx.limiter.now();
     let go;
@@ -203,8 +242,9 @@ async function send(ctx, kind, url, init, { by, answerBy, retries = 0, halt }) {
       counts[inWindow] = (counts[inWindow] ?? 0) + 1;
       return response;
     }
+    ctx.refusals++;
     const after = retryAfter(response, limiter.now());
-    const pause = Math.min(after ?? BACKOFF_MS * 2 ** attempt, MAX_PAUSE_MS);
+    const pause = Math.min(after ?? backoffMs * 2 ** attempt, MAX_PAUSE_MS);
     limiter.pause(pause);
     ctx.log({ type: "google_429", request: kind, attempt: attempt + 1, retry_after_ms: after, pause_ms: pause,
       sent_in_window: limiter.recent(WINDOW_MS), window_ms: WINDOW_MS, interval_ms: limiter.intervalMs,
@@ -214,13 +254,15 @@ async function send(ctx, kind, url, init, { by, answerBy, retries = 0, halt }) {
 }
 
 // An article page that redirects stays on news.google.com for at most three hops; anywhere else (Google's consent page,
-// should it come back despite the cookie), the link does not decode. Returns the signature or why not; `stop` when
-// the rest should not be asked either; `halted` when another page stopped them while this one waited for the limit.
+// should it come back despite the cookie), the link does not decode. A page answered 429 is asked once more, after the
+// pause, when that 429 is the call's first; a second 429 in the call stops the decoding. Returns the signature or why
+// not; `stop` when the rest should not be asked either; `halted` when another page stopped them while this one waited
+// for the limit.
 async function signatureOf(ctx, id, edition, limits) {
   const [hl, gl, ceid] = EDITIONS[edition];
   let url = `${RSS_ARTICLE}${id}?${new URLSearchParams({ hl, gl, ceid })}`;
   for (let hop = 0; hop < 3; hop++) {
-    const response = await send(ctx, "article", url, { redirect: "manual", headers: CONSENT }, limits);
+    const response = await send(ctx, "article", url, { redirect: "manual", headers: CONSENT }, { ...limits, backoffMs: PAGE_PAUSE_MS });
     if (!response) return { halted: true };
     const location = response.headers?.get?.("location");
     if (response.status >= 300 && response.status < 400 && location) {
@@ -229,22 +271,27 @@ async function signatureOf(ctx, id, edition, limits) {
       url = next.href;
       continue;
     }
-    if (response.status === 429) return { reason: "an article page answered HTTP 429, so decoding stopped there", stop: true };
+    if (response.status === 429 && ctx.refusals === 1) {
+      hop--;   // the same page again: the limiter holds it, and every other request, for the pause
+      continue;
+    }
+    if (response.status === 429) return { reason: "a second request in this call answered HTTP 429, so decoding stopped there", stop: true };
+    if (response.status === 400) return { reason: "the article page answered HTTP 400: not a link from a search; use the item's id" };
     if (!response.ok) return { reason: `the article page answered HTTP ${response.status}` };
     return parseSignature(await response.text()) ?? { reason: "the article page carries no signature" };
   }
   return { reason: "the article page redirected more than three times" };
 }
 
-// Decodes the links of items[0 .. count) in place; returns a Map from the index of each link left with url null to why,
-// in the order the reasons were found. Once Google sends one article page elsewhere, or answers one 429, the rest are
-// not asked, even the pages already waiting for the limit. Once the rate limit leaves a page no time, the links after
-// it are not asked, while the pages ahead of it in the limit's queue still go. A link not asked carries the reason
-// it stopped for. The article pages stop being sent one interval before the decoding request's own cutoff, so for a
+// Decodes the links of items[0 .. count) in place, each asked in editionOf(index); returns a Map from the index of each
+// link left with url null to why, in the order the reasons were found. Once Google sends one article page elsewhere, or
+// answers the call's second 429, the rest are not asked, even the pages already waiting for the limit; after its first
+// 429 the others go on. Once the rate limit leaves a page no time, the links after it are not asked, while the pages
+// ahead of it in the limit's queue still go. A link not asked carries the reason it stopped for. The article pages stop being sent one interval before the decoding request's own cutoff, so for a
 // lone call the limit lets the decoding request go; under many queued calls, requests queued ahead of it can still
 // push it past its cutoff. A page that has not answered a second before the decoding request's cutoff is given up,
 // so a hung page does not cost the call its headlines or the other links.
-async function decode(ctx, items, count, edition) {
+async function decode(ctx, items, count, editionOf) {
   const pending = [];
   const reasons = new Map();
   const halt = { stopped: false };   // the pages waiting for the limit are not sent either
@@ -257,7 +304,7 @@ async function decode(ctx, items, count, edition) {
       const id = articleId(items[index].google_url);
       let found;
       try {
-        found = id ? await signatureOf(ctx, id, edition, pages) : { reason: "a link is not a Google News article" };
+        found = id ? await signatureOf(ctx, id, editionOf(index), pages) : { reason: "a link is not a Google News article" };
       } catch (e) {
         if (e instanceof RateLimited) {
           found = { reason: `${e.google ? "Google's 429 pause" : "the rate limit"} left no time to ask the rest before the call's limit`, stop: true, late: true };
@@ -304,9 +351,9 @@ async function decode(ctx, items, count, edition) {
 }
 
 // One news call's state: its requests' limit and deadline, its time spent waiting and its answered requests.
-function context(fetchFn, { deadline, limiter, log }) {
+function context(fetchFn, { deadline, limiter, log, map }) {
   if (!Number.isFinite(deadline)) throw new Error("a news call needs the call's deadline");
-  return { fetchFn, limiter, deadline, log, queuedMs: 0, waiting: 0, waitStart: 0, answered: {} };
+  return { fetchFn, limiter, deadline, log, map, queuedMs: 0, waiting: 0, waitStart: 0, answered: {}, refusals: 0 };
 }
 
 // The call's answered requests in one line, by kind and by the requests sent in the 12 s before (as google_429 lines
@@ -320,17 +367,19 @@ function logAnswered(ctx) {
 const waited = (ctx) => ctx.queuedMs >= 1000 ? [`the call waited ${Math.round(ctx.queuedMs / 1000)} s for the daemon's news.google.com rate limit`] : [];
 
 // Decodes items[0 .. count), where a failure that is not a link's own (an unexpected answer) is every tried link's.
-const decodeAll = (ctx, items, count, edition) => decode(ctx, items, count, edition)
+const decodeAll = (ctx, items, count, editionOf) => decode(ctx, items, count, editionOf)
   .catch((e) => new Map(items.slice(0, count).map((_, index) => [index, String(e.message || e)])));
 
 /**
  * Google News' headlines for `query` in one edition, published between `from` and `to` (YYYY-MM-DD), the first
  * `decode` links decoded. Every request goes through the shared rate limit and is sent before `deadline` (ms since
- * the epoch, the call's own limit); `log` gets a line for each 429 and one with the call's answered requests.
+ * the epoch, the call's own limit); `log` gets a line for each 429 and one with the call's answered requests. Each item
+ * gets an id in `map`, for googleNewsDecode.
  */
-export async function googleNews(fetchFn, { query, edition, from, to, decode: count = DECODE }, { deadline, limiter = NEWS_LIMITER, log = () => {} }) {
+export async function googleNews(fetchFn, { query, edition, from, to, decode: count = DECODE },
+  { deadline, limiter = NEWS_LIMITER, log = () => {}, map = NEWS_IDS }) {
   if (!Object.hasOwn(EDITIONS, edition)) throw new Error(`no edition ${edition}: one of ${Object.keys(EDITIONS).join(", ")}`);
-  const ctx = context(fetchFn, { deadline, limiter, log });
+  const ctx = context(fetchFn, { deadline, limiter, log, map });
   try {
     return await search(ctx, { query, edition, from, to, count });
   } finally {
@@ -359,15 +408,15 @@ async function search(ctx, { query, edition, from, to, count }) {
     if (e.name === "TimeoutError") throw new Error("Google News did not answer the search before this call's limit");
     throw e;
   }
-  const items = parseSearch(xml, { from, to });
+  const items = parseSearch(xml, { from, to }).map((item) => ({ id: ctx.map.add({ ...item, edition }), ...item }));
   const tried = Math.min(count, items.length);
-  const reasons = tried ? await decodeAll(ctx, items, tried, edition) : new Map();
+  const reasons = tried ? await decodeAll(ctx, items, tried, () => edition) : new Map();
   const decoded = items.filter((i) => i.url).length;
   const out = { query, edition, from, to, decoded: `${decoded} of ${items.length}`, items };
   const note = [];
   if (decoded < tried) note.push(`${tried - decoded} links did not decode (${[...new Set(reasons.values())].join("; ")})`);
   if (tried < items.length) {
-    note.push(tried ? `the ${items.length - tried} links after the first ${tried} were not decoded (decode: ${count}; raise it, or pass the ones you keep to news_decode)`
+    note.push(tried ? `the ${items.length - tried} links after the first ${tried} were not decoded (decode: ${count}; pass the ids of the ones you keep to news_decode)`
       : "no link was decoded (decode: 0)");
   }
   if (decoded < items.length) note.push("their url is null, and google_url is Google's redirect, which a reader may not open");
@@ -377,18 +426,41 @@ async function search(ctx, { query, edition, from, to, count }) {
 }
 
 /**
- * Each Google News link (a news_search item's google_url) decoded to the outlet's page, asked in `edition`, as
- * news_search decodes them: through the shared rate limit, before `deadline`, stopping after a 429. A link that does
- * not decode has url null and the reason.
+ * The links a caller keeps decoded to the outlet's pages, as news_search decodes them: through the shared rate limit,
+ * before `deadline`, going on after the call's first 429 and stopping at its second. `ids` are news_search items' ids,
+ * each asked in its search's edition and answered with the item's title; an id not in `map` gets UNKNOWN_ID and costs
+ * no request. `google_urls` are Google News links from elsewhere, asked in `edition`. A link that does not decode has
+ * url null and the reason. The links come back in the order given, ids first.
  */
-export async function googleNewsDecode(fetchFn, { google_urls, edition }, { deadline, limiter = NEWS_LIMITER, log = () => {} }) {
+export async function googleNewsDecode(fetchFn, { ids = [], google_urls = [], edition },
+  { deadline, limiter = NEWS_LIMITER, log = () => {}, map = NEWS_IDS }) {
   if (!Object.hasOwn(EDITIONS, edition)) throw new Error(`no edition ${edition}: one of ${Object.keys(EDITIONS).join(", ")}`);
-  const ctx = context(fetchFn, { deadline, limiter, log });
+  if (!ids.length && !google_urls.length) throw new Error("pass the ids of news_search items, or google_urls");
+  const ctx = context(fetchFn, { deadline, limiter, log, map });
   try {
-    const links = google_urls.map((google_url) => ({ google_url, url: null }));
-    const reasons = await decodeAll(ctx, links, links.length, edition);
-    for (const [index, reason] of reasons) links[index].reason = reason;
-    const out = { edition, decoded: `${links.filter((l) => l.url).length} of ${links.length}`, links };
+    const links = [];   // the reply's, in the order given
+    const asked = [];   // the ones decoded: { google_url, edition, url, link }
+    for (const id of ids) {
+      const item = map.get(id);
+      if (!item) {
+        links.push({ id, url: null, reason: UNKNOWN_ID });
+        continue;
+      }
+      const link = { id, title: item.title, url: null };
+      links.push(link);
+      asked.push({ google_url: item.google_url, edition: item.edition, url: null, link });
+    }
+    for (const google_url of google_urls) {
+      const link = { google_url, url: null };
+      links.push(link);
+      asked.push({ google_url, edition, url: null, link });
+    }
+    const reasons = asked.length ? await decodeAll(ctx, asked, asked.length, (index) => asked[index].edition) : new Map();
+    asked.forEach(({ url, link }, index) => {
+      link.url = url;
+      if (reasons.has(index)) link.reason = reasons.get(index);
+    });
+    const out = { decoded: `${links.filter((l) => l.url).length} of ${links.length}`, links };
     const note = waited(ctx);
     if (note.length) out.note = note.join("; ");
     return out;
